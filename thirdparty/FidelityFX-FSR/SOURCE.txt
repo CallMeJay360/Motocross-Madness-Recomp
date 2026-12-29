@@ -1,0 +1,5 @@
+GPUOpen-Effects/FidelityFX-FSR, ffx-fsr/ffx_a.h and ffx_fsr1.h (master,
+downloaded 2026-12-22). MIT, the license is at the top of each file. Unchanged.
+
+Used by src/native/fsr1_pass.cpp, as C++ and (embedded by CMakeLists.txt) as HLSL,
+and by src/native/sharpen_pass.cpp as HLSL.

@@ -1,0 +1,7 @@
+NVIDIAGameWorks/HBAOPlus, src/shaders/src/ (into shaders/) and LICENSE.txt, commit
+ea2885cfa9e07784648a028fdd0cb48a4c85da05, downloaded 2026-12-23. Unchanged.
+Nvidia Source Code License (1-Way Commercial), see LICENSE.txt: it covers this work
+although the files' own headers speak of a separate agreement.
+
+Not compiled. src/native/hbao_plus.hlsl is adapted from these files and stays under
+the same license; its header lists the changes. Ship LICENSE.txt with the port.

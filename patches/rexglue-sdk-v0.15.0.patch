@@ -1,0 +1,4450 @@
+diff --git a/src/base/CMakeLists.txt b/src/base/CMakeLists.txt
+index 91d0546c..d3bc8d44 100644
+--- a/src/base/CMakeLists.txt
++++ b/src/base/CMakeLists.txt
+@@ -24,6 +24,7 @@ target_sources(
+           log_sink.cpp
+           logger.cpp
+           message_box.cpp
++          native_output.cpp
+           module_group.cpp
+           path.cpp
+           path_settings.cpp
+diff --git a/src/gpu/xenos/CMakeLists.txt b/src/gpu/xenos/CMakeLists.txt
+index 958fff92..941665f3 100644
+--- a/src/gpu/xenos/CMakeLists.txt
++++ b/src/gpu/xenos/CMakeLists.txt
+@@ -67,6 +67,7 @@ if (REXGLUE_GPU_D3D12)
+       d3d12/texture_cache.cpp
+       d3d12/deferred_command_list.cpp
+       d3d12/pipeline_cache.cpp
++      d3d12/native_rhi_d3d12.cpp
+   )
+ endif ()
+ 
+@@ -213,6 +214,7 @@ if (REXGLUE_GPU_D3D12)
+             dxgi
+             dxguid
+             dxc-headers
++            d3dcompiler
+   )
+   if (REXGPU_XENOS_DXBC_THIRDPARTY_SOURCES)
+     set_source_files_properties(
+diff --git a/src/gpu/xenos/command_processor.cpp b/src/gpu/xenos/command_processor.cpp
+index f37f346f..537646e9 100644
+--- a/src/gpu/xenos/command_processor.cpp
++++ b/src/gpu/xenos/command_processor.cpp
+@@ -22,6 +22,7 @@
+ #include <format>
+ 
+ #include <rex/bit.h>
++#include <rex/gpu/native_output.h>
+ #include <rex/platform/perf.h>
+ #include <rex/logging/log_category.h>
+ #include <rex/chrono.h>
+@@ -340,11 +341,11 @@ void CommandProcessor::WorkerThreadMain() {
+ #endif
+       PrepareForWait();
+       do {
+-        const int wait_time_ms = 5;
++        const i64 wait_time_ms = std::clamp<i64>(MicrosecondsToNativeFrame() / 1000, 1, 5);
+         rex::platform::Wait(write_ptr_index_event_.get(), true,
+                             std::chrono::milliseconds(wait_time_ms));
+         write_ptr_index = write_ptr_index_.load();
+-      } while (worker_running_ && !HasPendingFns() &&
++      } while (worker_running_ && !HasPendingFns() && MicrosecondsToNativeFrame() > 0 &&
+                (write_ptr_index == 0xBAADF00D || read_ptr_index_ == write_ptr_index));
+       ReturnFromWait();
+ #ifdef REXGLUE_ENABLE_PERF_COUNTERS
+@@ -353,6 +354,10 @@ void CommandProcessor::WorkerThreadMain() {
+       if (!worker_running_ || HasPendingFns()) {
+         continue;
+       }
++      if (MicrosecondsToNativeFrame() <= 0) {
++        IssueNativeFrame();
++        continue;
++      }
+     }
+     REX_ASSERT(read_ptr_index_ != write_ptr_index);
+ 
+@@ -1124,6 +1129,9 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
+         break;
+     }
+     if (!matched) {
++      if (MicrosecondsToNativeFrame() <= 0) {
++        IssueNativeFrame();
++      }
+       // The guest may wait for ring space before it writes what this packet waits on. A wait in an
+       // indirect buffer publishes only up to the primary packet that started the buffer.
+       if (attempts == 0 && primary_reader_ != nullptr) {
+diff --git a/src/gpu/xenos/command_processor.h b/src/gpu/xenos/command_processor.h
+index a255c1e2..5b95653f 100644
+--- a/src/gpu/xenos/command_processor.h
++++ b/src/gpu/xenos/command_processor.h
+@@ -123,6 +123,9 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
+    */
+   virtual void IssueSwap(u32 frontbuffer_ptr, u32 frontbuffer_width, u32 frontbuffer_height) = 0;
+ 
++  /** Presents a frame the game draws between two swaps (see SetNativeFrameTimer). */
++  virtual void IssueNativeFrame() {}
++
+   /**
+    * Initializes the shader storage. May run on another thread while the command processor is
+    * paused.
+diff --git a/src/gpu/xenos/d3d12/command_processor.cpp b/src/gpu/xenos/d3d12/command_processor.cpp
+index 73cab1f3..17b77c6c 100644
+--- a/src/gpu/xenos/d3d12/command_processor.cpp
++++ b/src/gpu/xenos/d3d12/command_processor.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include <bit>
+ #include <algorithm>
++#include <chrono>
+ #include <cstdarg>
+ #include <cstring>
+ #include <sstream>
+@@ -20,7 +21,10 @@
+ #include <rex/math.h>
+ #include <rex/assert.h>
+ #include <rex/platform/perf.h>
++#include <rex/platform/thread.h>
+ #include "gpu/xenos/d3d12/command_processor.h"
++#include "gpu/xenos/d3d12/native_rhi_d3d12.h"
++#include <rex/gpu/native_output.h>
+ #include "gpu/xenos/physical_memory.h"
+ #include "gpu/xenos/xenos_counters.h"
+ #include "gpu/xenos/d3d12/d3d12_xenos_graphics_driver.h"
+@@ -1535,6 +1539,10 @@ void D3D12CommandProcessor::ShutdownContext() {
+   window_title_state_.store(0, std::memory_order_release);
+   AwaitAllQueueOperationsCompletion();
+   InvalidateAllVertexBufferResidency();
++  if (native_rhi_device_ != nullptr) {
++    DestroyNativeRhiDevice(native_rhi_device_);
++    native_rhi_device_ = nullptr;
++  }
+   ShutdownOcclusionQueryResources();
+ #ifdef REXGLUE_ENABLE_PERF_COUNTERS
+   ShutdownGPUTiming();
+@@ -1814,6 +1822,16 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+     return;
+   }
+ 
++  // A swap that came early waits for its turn (see SetNativeSwapTimer).
++  for (i64 wait = MicrosecondsToNativeSwap(); wait > 0; wait = MicrosecondsToNativeSwap()) {
++    const i64 to_frame = MicrosecondsToNativeFrame();
++    if (to_frame <= 0) {
++      IssueNativeFrame();
++    } else {
++      rex::platform::SleepFor(std::chrono::microseconds(std::min(wait, to_frame)));
++    }
++  }
++
+   if (!BeginSubmission(true)) {
+     REXGPU_ERROR("IssueSwap: BeginSubmission failed");
+     return;
+@@ -1888,11 +1906,28 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+   u32 display_width = std::max(static_cast<u32>(1), video_mode.width);
+   u32 display_height = std::max(static_cast<u32>(1), video_mode.height);
+   TryParsePresentAspect(GetXenosSettings().present_aspect.Get(), display_width, display_height);
++  GetNativeOutputAspect(display_width, display_height);
++
++  // The emulated image is guest_output_width x guest_output_height. The output image holding it
++  // may be larger, for native drawing at the window's size (see SetNativeOutputWindowSized).
++  u32 output_width = guest_output_width;
++  u32 output_height = guest_output_height;
++  if (IsNativeOutputWindowSized() && HasNativeOutputPostProcessor()) {
++    const auto [window_width, window_height] =
++        presenter->GetGuestOutputSizeInSurface(display_width, display_height);
++    if (window_width >= guest_output_width && window_height >= guest_output_height) {
++      output_width = window_width;
++      output_height = window_height;
++    }
++  }
++
++  const std::pair<u32, u32> window_size = presenter->GetSurfaceSize();
+ 
+   presenter->RefreshGuestOutput(
+-      guest_output_width, guest_output_height, display_width, display_height,
+-      [this, &swap_texture_srv_desc, frontbuffer_format, swap_texture_resource, guest_output_width,
+-       guest_output_height](gpu::Presenter::GuestOutputRefreshContext& context) -> bool {
++      output_width, output_height, display_width, display_height,
++      [this, window_size, &swap_texture_srv_desc, frontbuffer_format, swap_texture_resource, guest_output_width,
++       guest_output_height, output_width, output_height, display_width,
++       display_height](gpu::Presenter::GuestOutputRefreshContext& context) -> bool {
+         const gpu::d3d12::D3D12Provider& provider = GetD3D12Provider();
+         ID3D12Device* device = provider.GetDevice();
+ 
+@@ -2002,6 +2037,39 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+             static_cast<gpu::d3d12::D3D12Presenter::D3D12GuestOutputRefreshContext&>(context)
+                 .GetResourceUAVCapable();
+ 
++        // Native output: the game may draw this frame itself (see rex/gpu/native_output.h).
++        NativeOutputContext native_context;
++        const bool has_native_renderer = HasNativeOutputRenderer();
++        if (has_native_renderer || HasNativeOutputPostProcessor()) {
++          if (native_rhi_device_ == nullptr) {
++            native_rhi_device_ = CreateNativeRhiDevice(this);
++          }
++          native_context.backend = NativeOutputBackend::kD3D12;
++          native_context.guest_output_width = output_width;
++          native_context.guest_output_height = output_height;
++          native_context.window_width = window_size.first;
++          native_context.window_height = window_size.second;
++          native_context.emulated_width = guest_output_width;
++          native_context.emulated_height = guest_output_height;
++          native_context.display_width = display_width;
++          native_context.display_height = display_height;
++          native_context.device = native_rhi_device_;
++          native_context.gamma_ramp_table =
++              reinterpret_cast<const uint32_t*>(GetGammaRamp256EntryTable());
++          native_context.gamma_ramp_pwl = reinterpret_cast<const uint32_t*>(GetGammaRampPWLRGB());
++          native_context.gamma_ramp_pwl_active = use_pwl_gamma_ramp;
++          native_context.cmd = NativeRhiBeginFrame(
++              native_rhi_device_, guest_output_resource,
++              gpu::d3d12::D3D12Presenter::kGuestOutputFormat,
++              gpu::d3d12::D3D12Presenter::kGuestOutputInternalState, output_width, output_height,
++              &native_context.guest_output);
++          if (has_native_renderer && TryRenderNativeOutput(native_context)) {
++            SubmitBarriers();
++            EndSubmission(true);
++            return true;
++          }
++        }
++
+         if (use_fxaa) {
+           fxaa_source_texture_submission_ = submission_current_;
+         }
+@@ -2131,6 +2199,13 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+                                 apply_gamma_dest_initial_state);
+         }
+ 
++        // Post-processing over the emulated output (sharpening, anti-aliasing, ...).
++        if (native_context.cmd != nullptr && HasNativeOutputPostProcessor()) {
++          InvokeNativeOutputPostProcessor(native_context);
++          native_swap_context_ = native_context;
++          native_swap_is_8bpc_ = !use_pwl_gamma_ramp && !use_fxaa;
++        }
++
+         // Submit all commands before returning the image, as the presenter submits its own after.
+         SubmitBarriers();
+         EndSubmission(true);
+@@ -2141,6 +2216,39 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+   EndSubmission(true);
+ }
+ 
++void D3D12CommandProcessor::IssueNativeFrame() {
++  gpu::Presenter* presenter = graphics_system_ ? graphics_system_->GetHostPresenter() : nullptr;
++  if (!presenter || !native_swap_context_.device || !HasNativeOutputPostProcessor() ||
++      !BeginSubmission(true)) {
++    return;
++  }
++  presenter->RefreshGuestOutput(
++      native_swap_context_.guest_output_width, native_swap_context_.guest_output_height,
++      native_swap_context_.display_width, native_swap_context_.display_height,
++      [this](gpu::Presenter::GuestOutputRefreshContext& context) -> bool {
++        context.SetIs8bpc(native_swap_is_8bpc_);
++        NativeOutputContext native_context = native_swap_context_;
++        native_context.between_swaps = true;
++        native_context.cmd = NativeRhiBeginFrame(
++            native_rhi_device_,
++            static_cast<gpu::d3d12::D3D12Presenter::D3D12GuestOutputRefreshContext&>(context)
++                .GetResourceUAVCapable(),
++            gpu::d3d12::D3D12Presenter::kGuestOutputFormat,
++            gpu::d3d12::D3D12Presenter::kGuestOutputInternalState,
++            native_context.guest_output_width, native_context.guest_output_height,
++            &native_context.guest_output);
++        InvokeNativeOutputPostProcessor(native_context);
++        // Submit before returning the image, as the presenter submits its own after.
++        SubmitBarriers();
++        EndSubmission(true);
++        return true;
++      });
++  // End the frame even without presenting, as IssueSwap does.
++  EndSubmission(true);
++  // The present thread otherwise sleeps until the next swap.
++  graphics_system_->NotifyImageBetweenSwaps();
++}
++
+ void D3D12CommandProcessor::OnPrimaryBufferEnd() {
+   if (GetD3D12Settings().submit_on_primary_buffer_end.Get() && submission_open_ &&
+       CanEndSubmissionImmediately()) {
+@@ -2154,6 +2262,41 @@ Shader* D3D12CommandProcessor::LoadShader(xenos::ShaderType shader_type,
+   return pipeline_cache_->LoadShader(shader_type, host_address, dword_count);
+ }
+ 
++// Brings the vertices a draw reads up to date in the shared memory.
++bool D3D12CommandProcessor::RequestVertexBuffers(const Shader& vertex_shader) {
++  const xenos::RegisterFile& regs = *register_file_;
++  const Shader::ConstantRegisterMap& constant_map_vertex = vertex_shader.GetConstantRegisterMap();
++  draw_request_ranges_.clear();
++  u64 vfetch_gathered[2] = {};
++  const VertexFetchGatherResult vfetch_gather = GatherVertexFetchRanges(
++      constant_map_vertex.vertex_fetch_bitmap, vertex_buffers_in_sync_,
++      GetXenosSettings().allow_invalid_fetch_constants.Get(),
++      [&regs](u32 index) { return regs.GetVertexFetch(index); }, draw_request_ranges_,
++      vfetch_gathered);
++  switch (vfetch_gather.error) {
++    case VertexFetchGatherError::kNone:
++      break;
++    case VertexFetchGatherError::kInvalidType:
++      REXGPU_WARN(
++          "Vertex fetch constant {} ({:08X} {:08X}) has \"invalid\" type! "
++          "This is incorrect behavior, but you can try bypassing this by "
++          "setting xenos.allow_invalid_fetch_constants=true.",
++          vfetch_gather.index, vfetch_gather.fetch.dword_0, vfetch_gather.fetch.dword_1);
++      return false;
++    case VertexFetchGatherError::kNotVertex:
++      REXGPU_WARN("Vertex fetch constant {} ({:08X} {:08X}) is completely invalid!",
++                  vfetch_gather.index, vfetch_gather.fetch.dword_0, vfetch_gather.fetch.dword_1);
++      return false;
++  }
++  REX_PERF_ADD("vertex_fetch_range_requests", static_cast<i64>(draw_request_ranges_.size()));
++  if (!shared_memory_->RequestRanges(draw_request_ranges_.data(), draw_request_ranges_.size())) {
++    REXGPU_FAIL(false, "Failed to request the vertex buffers of a draw in the shared memory");
++  }
++  vertex_buffers_in_sync_[0] |= vfetch_gathered[0];
++  vertex_buffers_in_sync_[1] |= vfetch_gathered[1];
++  return true;
++}
++
+ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType primitive_type,
+                                       [[maybe_unused]] u32 index_count,
+                                       [[maybe_unused]] IndexBuffer* index_buffer_info,
+@@ -2167,6 +2310,46 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+     return IssueCopy();
+   }
+ 
++  if (MicrosecondsToNativeFrame() <= 0) {
++    IssueNativeFrame();
++  }
++
++  if (HasNativeDrawObserver()) {
++    NativeDrawContext native;
++    native.primitive = uint32_t(primitive_type);
++    native.index_count = index_count;
++    native.fetch_constants =
++        &regs.values[std::to_underlying(xenos::Register::SHADER_CONSTANT_FETCH_00_0)];
++    native.float_constants =
++        &regs.values[std::to_underlying(xenos::Register::SHADER_CONSTANT_000_X)];
++    if (Shader* active_vertex_shader = GetActiveVertexShader()) {
++      native.vertex_ucode = active_vertex_shader->GetUcodeDwords();
++      native.vertex_ucode_dwords = uint32_t(active_vertex_shader->GetUcodeDwordCount());
++      native.vertex_ucode_hash = active_vertex_shader->GetUcodeDataHash();
++    }
++    native.stencil_ref_mask = regs.values[std::to_underlying(xenos::Register::RB_STENCILREFMASK)];
++    native.stencil_ref_mask_bf =
++        regs.values[std::to_underlying(xenos::Register::RB_STENCILREFMASK_BF)];
++    native.pa_su_sc_mode_cntl =
++        regs.values[std::to_underlying(xenos::Register::PA_SU_SC_MODE_CNTL)];
++    native.pa_su_vtx_cntl = regs.values[std::to_underlying(xenos::Register::PA_SU_VTX_CNTL)];
++    native.rb_colorcontrol = regs.values[std::to_underlying(xenos::Register::RB_COLORCONTROL)];
++    native.rb_alpha_ref = regs.values[std::to_underlying(xenos::Register::RB_ALPHA_REF)];
++    native.rb_surface_info = regs.values[std::to_underlying(xenos::Register::RB_SURFACE_INFO)];
++    native.rb_color_mask = regs.values[std::to_underlying(xenos::Register::RB_COLOR_MASK)];
++    native.rb_blendcontrol0 =
++        regs.values[std::to_underlying(xenos::Register::RB_BLENDCONTROL0)];
++    native.vertex_booleans =
++        regs.values[std::to_underlying(xenos::Register::SHADER_CONSTANT_BOOL_000_031)];
++    native.pixel_booleans =
++        regs.values[std::to_underlying(xenos::Register::SHADER_CONSTANT_BOOL_128_159)];
++    const draw_state::D3D10DepthBias depth_bias =
++        draw_state::GetD3D10DepthBias(regs, draw_state::IsPrimitivePolygonal(regs));
++    native.depth_bias = depth_bias.constant;
++    native.depth_bias_slope_scaled = depth_bias.slope_scaled;
++    InvokeNativeDrawObserver(native);
++  }
++
+   bool surface_pitch_is_zero = regs.Get<xenos::reg::RB_SURFACE_INFO>().surface_pitch == 0;
+ 
+   auto vertex_shader = static_cast<D3D12Shader*>(GetActiveVertexShader());
+@@ -2216,6 +2399,11 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+     return false;
+   }
+ 
++  if (!memexport_used &&
++      IsTargetDrawnNatively(regs.values[std::to_underlying(xenos::Register::RB_SURFACE_INFO)])) {
++    return RequestVertexBuffers(*vertex_shader);
++  }
++
+   PrimitiveProcessor::ProcessingResult primitive_processing_result;
+   if (!primitive_processor_->Process(primitive_processing_result)) {
+     return false;
+@@ -2339,42 +2527,15 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+     draw_state::AddMemExportRanges(regs, *pixel_shader, memexport_ranges_);
+   }
+ 
+-  const Shader::ConstantRegisterMap& constant_map_vertex = vertex_shader->GetConstantRegisterMap();
+-  draw_request_ranges_.clear();
+-  u64 vfetch_gathered[2] = {};
+-  const VertexFetchGatherResult vfetch_gather = GatherVertexFetchRanges(
+-      constant_map_vertex.vertex_fetch_bitmap, vertex_buffers_in_sync_,
+-      GetXenosSettings().allow_invalid_fetch_constants.Get(),
+-      [&regs](u32 index) { return regs.GetVertexFetch(index); }, draw_request_ranges_,
+-      vfetch_gathered);
+-  switch (vfetch_gather.error) {
+-    case VertexFetchGatherError::kNone:
+-      break;
+-    case VertexFetchGatherError::kInvalidType:
+-      REXGPU_WARN(
+-          "Vertex fetch constant {} ({:08X} {:08X}) has \"invalid\" type! "
+-          "This is incorrect behavior, but you can try bypassing this by "
+-          "setting xenos.allow_invalid_fetch_constants=true.",
+-          vfetch_gather.index, vfetch_gather.fetch.dword_0, vfetch_gather.fetch.dword_1);
+-      return false;
+-    case VertexFetchGatherError::kNotVertex:
+-      REXGPU_WARN("Vertex fetch constant {} ({:08X} {:08X}) is completely invalid!",
+-                  vfetch_gather.index, vfetch_gather.fetch.dword_0, vfetch_gather.fetch.dword_1);
+-      return false;
++  if (!RequestVertexBuffers(*vertex_shader)) {
++    return false;
+   }
+-  REX_PERF_ADD("vertex_fetch_range_requests", static_cast<i64>(draw_request_ranges_.size()));
+-
+   for (const draw_state::MemExportRange& memexport_range : memexport_ranges_) {
+-    draw_request_ranges_.emplace_back(memexport_range.base_address_dwords << 2,
+-                                      memexport_range.size_bytes);
+-  }
+-  if (!shared_memory_->RequestRanges(draw_request_ranges_.data(), draw_request_ranges_.size())) {
+-    REXGPU_FAIL(false,
+-                "Failed to request the vertex buffers and memexport streams of a draw in the "
+-                "shared memory");
++    if (!shared_memory_->RequestRange(memexport_range.base_address_dwords << 2,
++                                      memexport_range.size_bytes)) {
++      REXGPU_FAIL(false, "Failed to request the memexport streams of a draw in the shared memory");
++    }
+   }
+-  vertex_buffers_in_sync_[0] |= vfetch_gathered[0];
+-  vertex_buffers_in_sync_[1] |= vfetch_gathered[1];
+   if (memexport_used && memexport_ranges_.empty()) {
+     if (!shared_memory_->RequestRange(0, SharedMemory::kBufferSize)) {
+       REXGPU_FAIL(false,
+@@ -2703,16 +2864,69 @@ bool D3D12CommandProcessor::IssueCopy() {
+       GetReadbackResolveMode(GetD3D12Settings().readback_resolve.Get());
+   if (readback_mode == ReadbackResolveMode::kDisabled) {
+     u32 written_address, written_length;
+-    return render_target_cache_->Resolve(physical_memory_, *shared_memory_, *texture_cache_,
+-                                         written_address, written_length);
++    return ResolveAndNotifyNative(written_address, written_length);
+   }
+   return IssueCopyReadbackResolvePath();
+ }
+ 
++// Executes the resolve, then lets the game's native renderer record a pass
++// at this point of the command stream (see NativeResolveContext).
++bool D3D12CommandProcessor::ResolveAndNotifyNative(u32& written_address, u32& written_length) {
++  if (IsTargetDrawnNatively(
++          register_file_->values[std::to_underlying(xenos::Register::RB_SURFACE_INFO)])) {
++    if (!render_target_cache_->GetResolveDestination(physical_memory_, written_address,
++                                                     written_length)) {
++      return false;
++    }
++  } else if (!render_target_cache_->Resolve(physical_memory_, *shared_memory_, *texture_cache_,
++                                            written_address, written_length)) {
++    return false;
++  }
++  if (written_length && HasNativeResolveHandler()) {
++    if (native_rhi_device_ == nullptr) {
++      native_rhi_device_ = CreateNativeRhiDevice(this);
++    }
++    NativeResolveContext context;
++    context.backend = NativeOutputBackend::kD3D12;
++    context.device = native_rhi_device_;
++    context.cmd = NativeRhiBeginPass(native_rhi_device_);
++    context.written_address = written_address;
++    context.written_length = written_length;
++    context.copy_dest_info =
++        register_file_->values[std::to_underlying(xenos::Register::RB_COPY_DEST_INFO)];
++    InvokeNativeResolveHandler(context);
++    InvalidateStateAfterNativePass();
++  }
++  return true;
++}
++
++// A native pass binds its own root signature, pipelines, descriptor heaps and
++// render targets on the shared command list: forget what this processor
++// believes is bound, as at the start of a submission.
++void D3D12CommandProcessor::InvalidateStateAfterNativePass() {
++  ff_viewport_update_needed_ = true;
++  ff_scissor_update_needed_ = true;
++  ff_blend_factor_update_needed_ = true;
++  ff_stencil_ref_update_needed_ = true;
++  ff_depth_bias_update_needed_ = true;
++  host_viewport_cache_.Invalidate();
++  current_guest_pipeline_ = nullptr;
++  current_external_pipeline_ = nullptr;
++  current_graphics_root_signature_ = nullptr;
++  current_graphics_root_up_to_date_ = 0;
++  if (bindless_resources_used_) {
++    deferred_command_list_.SetDescriptorHeaps(view_bindless_heap_, sampler_bindless_heap_current_);
++  } else {
++    view_bindful_heap_current_ = nullptr;
++    sampler_bindful_heap_current_ = nullptr;
++  }
++  primitive_topology_ = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
++  render_target_cache_->InvalidateCommandListRenderTargets();
++}
++
+ bool D3D12CommandProcessor::IssueCopyReadbackResolvePath() {
+   u32 written_address, written_length;
+-  if (!render_target_cache_->Resolve(physical_memory_, *shared_memory_, *texture_cache_,
+-                                     written_address, written_length)) {
++  if (!ResolveAndNotifyNative(written_address, written_length)) {
+     return false;
+   }
+ 
+diff --git a/src/gpu/xenos/d3d12/command_processor.h b/src/gpu/xenos/d3d12/command_processor.h
+index ee5c81ce..cc59557c 100644
+--- a/src/gpu/xenos/d3d12/command_processor.h
++++ b/src/gpu/xenos/d3d12/command_processor.h
+@@ -11,6 +11,8 @@
+ 
+ #pragma once
+ 
++#include <rex/gpu/native_output.h>
++#include <rex/gpu/native_rhi.h>
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
+@@ -58,6 +60,9 @@ class D3D12CommandProcessor : public CommandProcessor {
+   void ClearCaches() override;
+   void InvalidateGPUMemory() override;
+ 
++  // The emulated GPU memory buffer (read by the native renderer).
++  D3D12SharedMemory* GetSharedMemory() const { return shared_memory_.get(); }
++
+   void InitializeShaderStorage(const std::filesystem::path& cache_root, u32 title_id,
+                                bool blocking) override;
+ 
+@@ -231,6 +236,7 @@ class D3D12CommandProcessor : public CommandProcessor {
+   void OnGammaRampPWLValueWritten() override;
+ 
+   void IssueSwap(u32 frontbuffer_ptr, u32 frontbuffer_width, u32 frontbuffer_height) override;
++  void IssueNativeFrame() override;
+ 
+   void OnPrimaryBufferEnd() override;
+ 
+@@ -389,6 +395,9 @@ class D3D12CommandProcessor : public CommandProcessor {
+   bool UpdateBindings(const D3D12Shader* vertex_shader, const D3D12Shader* pixel_shader,
+                       ID3D12RootSignature* root_signature, bool shared_memory_is_uav);
+   bool IssueCopyReadbackResolvePath();
++  bool ResolveAndNotifyNative(u32& written_address, u32& written_length);
++  void InvalidateStateAfterNativePass();
++  bool RequestVertexBuffers(const Shader& vertex_shader);
+   bool IssueDrawMemexportReadbackFullPath(u32 total_size);
+   bool IssueDrawMemexportReadbackFastPath(u32 total_size);
+ 
+@@ -603,6 +612,12 @@ class D3D12CommandProcessor : public CommandProcessor {
+   /** Requesting submission and resource pairs, sorted by submission. */
+   std::deque<std::pair<u64, ID3D12Resource*>> resources_for_deletion_;
+ 
++  // Native-render RHI wrapper, created on the first frame that needs it.
++  nrhi::Device* native_rhi_device_ = nullptr;
++  // The last swap's output, for frames the game draws between swaps.
++  NativeOutputContext native_swap_context_;
++  bool native_swap_is_8bpc_ = false;
++
+   static constexpr u32 kScratchBufferSizeIncrement = 16 * 1024 * 1024;
+   ID3D12Resource* scratch_buffer_ = nullptr;
+   u32 scratch_buffer_size_ = 0;
+diff --git a/src/gpu/xenos/d3d12/deferred_command_list.cpp b/src/gpu/xenos/d3d12/deferred_command_list.cpp
+index 4d5468c3..f8bc186f 100644
+--- a/src/gpu/xenos/d3d12/deferred_command_list.cpp
++++ b/src/gpu/xenos/d3d12/deferred_command_list.cpp
+@@ -25,6 +25,7 @@ DeferredCommandList::DeferredCommandList(const D3D12CommandProcessor& command_pr
+ 
+ void DeferredCommandList::Reset() {
+   command_stream_.Clear();
++  functions_.clear();
+ }
+ 
+ void DeferredCommandList::Execute(ID3D12GraphicsCommandList* command_list,
+@@ -39,6 +40,8 @@ void DeferredCommandList::Execute(ID3D12GraphicsCommandList* command_list,
+   // Queried at the first depth bias.
+   Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList9> command_list_9;
+   bool command_list_9_queried = false;
++  // Queried at the first shading rate.
++  Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList5> command_list_5;
+   while (stream_remaining != 0) {
+     const CommandHeader& header = *reinterpret_cast<const CommandHeader*>(stream);
+     stream += kCommandHeaderSizeElements;
+@@ -169,6 +172,13 @@ void DeferredCommandList::Execute(ID3D12GraphicsCommandList* command_list,
+           command_list_9->RSSetDepthBias(args[0], args[1], args[2]);
+         }
+       } break;
++      case Command::kD3DRSSetShadingRate: {
++        if (!command_list_5) command_list->QueryInterface(IID_PPV_ARGS(&command_list_5));
++        if (command_list_5) {
++          command_list_5->RSSetShadingRate(*reinterpret_cast<const D3D12_SHADING_RATE*>(stream),
++                                           nullptr);
++        }
++      } break;
+       case Command::kD3DResourceBarrier: {
+         static_assert(alignof(D3D12_RESOURCE_BARRIER) <= alignof(uintmax_t));
+         command_list->ResourceBarrier(
+@@ -293,6 +303,9 @@ void DeferredCommandList::Execute(ID3D12GraphicsCommandList* command_list,
+                                                                sizeof(DebugMarkerHeader));
+         command_list->SetMarker(1, label_name, static_cast<UINT>(args.label_length + 1));
+       } break;
++      case Command::kCallWithCommandList: {
++        functions_[*reinterpret_cast<const size_t*>(stream)](command_list);
++      } break;
+       default:
+         REX_UNHANDLED_CASE(header.command);
+         break;
+diff --git a/src/gpu/xenos/d3d12/deferred_command_list.h b/src/gpu/xenos/d3d12/deferred_command_list.h
+index 8c8f87c2..e2634744 100644
+--- a/src/gpu/xenos/d3d12/deferred_command_list.h
++++ b/src/gpu/xenos/d3d12/deferred_command_list.h
+@@ -14,6 +14,8 @@
+ #include <algorithm>
+ #include <cstdint>
+ #include <cstring>
++#include <functional>
++#include <utility>
+ #include <vector>
+ 
+ #include <rex/assert.h>
+@@ -295,6 +297,15 @@ class DeferredCommandList {
+     args[2] = slope_scaled_depth_bias;
+   }
+ 
++  /**
++   * Sets how many pixels share one run of the pixel shader, through ID3D12GraphicsCommandList5.
++   * Only for devices with D3D12_OPTIONS6 VariableShadingRateTier 1 or higher.
++   */
++  void D3DRSSetShadingRate(D3D12_SHADING_RATE rate) {
++    *reinterpret_cast<D3D12_SHADING_RATE*>(
++        WriteCommand(Command::kD3DRSSetShadingRate, sizeof(D3D12_SHADING_RATE))) = rate;
++  }
++
+   void D3DResourceBarrier(UINT num_barriers, const D3D12_RESOURCE_BARRIER* barriers) {
+     if (num_barriers == 0) {
+       return;
+@@ -467,6 +478,13 @@ class DeferredCommandList {
+     std::memcpy(args_ptr + sizeof(DebugMarkerHeader), label_name, label_len + 1);
+   }
+ 
++  // Calls the function with the real command list when execution gets here.
++  void CallWithCommandList(std::function<void(void* command_list)> function) {
++    *reinterpret_cast<size_t*>(WriteCommand(Command::kCallWithCommandList, sizeof(size_t))) =
++        functions_.size();
++    functions_.push_back(std::move(function));
++  }
++
+   void EndDebugMarker() { WriteCommand(Command::kEndDebugMarker, 0); }
+ 
+   void InsertDebugMarker(const char* label_name) {
+@@ -501,6 +519,7 @@ class DeferredCommandList {
+     kD3DOMSetStencilRef,
+     kD3DOMSetFrontAndBackStencilRef,
+     kD3DRSSetDepthBias,
++    kD3DRSSetShadingRate,
+     kD3DResourceBarrier,
+     kRSSetScissorRect,
+     kRSSetViewport,
+@@ -523,6 +542,7 @@ class DeferredCommandList {
+     kBeginDebugMarker,
+     kEndDebugMarker,
+     kInsertDebugMarker,
++    kCallWithCommandList,
+   };
+ 
+   using Stream = gpu::DeferredStream<Command>;
+@@ -670,6 +690,8 @@ class DeferredCommandList {
+ 
+   /** uintmax_t gives all structures uint64_t and pointer alignment. */
+   Stream command_stream_;
++  // Of the kCallWithCommandList commands, which hold the index.
++  std::vector<std::function<void(void* command_list)>> functions_;
+ };
+ 
+ }  // namespace rex::gpu::d3d12
+diff --git a/src/gpu/xenos/d3d12/render_target_cache.cpp b/src/gpu/xenos/d3d12/render_target_cache.cpp
+index 2deb8af4..a34728e8 100644
+--- a/src/gpu/xenos/d3d12/render_target_cache.cpp
++++ b/src/gpu/xenos/d3d12/render_target_cache.cpp
+@@ -10,6 +10,8 @@
+  */
+ 
+ #include "thirdparty/dxbc/DXBCChecksum.h"
++#include <mutex>
++#include <unordered_set>
+ 
+ #include <algorithm>
+ #include <array>
+@@ -1070,6 +1072,23 @@ void D3D12RenderTargetCache::WriteEDRAMUintPow2UAVDescriptor(D3D12_CPU_DESCRIPTO
+                                 D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+ }
+ 
++bool D3D12RenderTargetCache::GetResolveDestination(IPhysicalMemory& memory,
++                                                   u32& address_out, u32& length_out) {
++  address_out = length_out = 0;
++  const bool fixed_16_truncated = IsFixed16TruncatedToMinus1To1();
++  draw_state::ResolveRequest resolve_info;
++  if (!draw_state::GetResolveInfo(GetXenosSettings(), GetRegisterFile(), memory,
++                                  GetDrawResolutionScaleX(), GetDrawResolutionScaleY(),
++                                  fixed_16_truncated, fixed_16_truncated, resolve_info)) {
++    return false;
++  }
++  if (resolve_info.coordinate_info.width_div_8 && resolve_info.height_div_8) {
++    address_out = resolve_info.copy_dest_extent_start;
++    length_out = resolve_info.copy_dest_extent_length;
++  }
++  return true;
++}
++
+ bool D3D12RenderTargetCache::Resolve(IPhysicalMemory& memory, D3D12SharedMemory& shared_memory,
+                                      D3D12TextureCache& texture_cache, u32& written_address_out,
+                                      u32& written_length_out) {
+@@ -1092,6 +1111,7 @@ bool D3D12RenderTargetCache::Resolve(IPhysicalMemory& memory, D3D12SharedMemory&
+     return true;
+   }
+ 
++
+   DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
+ 
+   bool copied = false;
+diff --git a/src/gpu/xenos/d3d12/render_target_cache.h b/src/gpu/xenos/d3d12/render_target_cache.h
+index b7330097..bdb9bc4c 100644
+--- a/src/gpu/xenos/d3d12/render_target_cache.h
++++ b/src/gpu/xenos/d3d12/render_target_cache.h
+@@ -76,6 +76,8 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
+   void WriteEDRAMUintPow2UAVDescriptor(D3D12_CPU_DESCRIPTOR_HANDLE handle,
+                                        u32 element_size_bytes_pow2);
+ 
++  // Where the current resolve would write to, without executing it.
++  bool GetResolveDestination(IPhysicalMemory& memory, u32& address_out, u32& length_out);
+   /**
+    * Resolves to a shared memory area according to the current registers and clears the render
+    * targets if needed. Requires a frame in progress. Descriptors cover the full shared memory
+diff --git a/src/gpu/xenos/draw_state.cpp b/src/gpu/xenos/draw_state.cpp
+index ec87cb5b..1002d1c2 100644
+--- a/src/gpu/xenos/draw_state.cpp
++++ b/src/gpu/xenos/draw_state.cpp
+@@ -894,6 +894,7 @@ bool GetResolveInfo(const XenosSettings& settings, const xenos::RegisterFile& re
+       settings.half_pixel_offset.Get() &&
+       regs.Get<xenos::reg::PA_SU_VTX_CNTL>().pix_center == xenos::PixelCenter::kD3DZero;
+   i32 exp_bias = is_depth ? 0 : rb_copy_dest_info.copy_dest_exp_bias;
++  info_out.raw_integer_copy = false;
+   ResolveEDRAMLayout depth_edram_info;
+   depth_edram_info.packed = 0;
+   if (is_depth || rb_copy_control.depth_clear_enable) {
+@@ -922,7 +923,23 @@ bool GetResolveInfo(const XenosSettings& settings, const xenos::RegisterFile& re
+     color_edram_info.format = static_cast<u32>(color_info.color_format);
+     color_edram_info.format_is_64bpp = is_64bpp;
+     color_edram_info.fill_half_pixel_offset = static_cast<u32>(fill_half_pixel_offset);
+-    if ((fixed_rg16_truncated_to_minus_1_to_1 &&
++    // A 16-bit fixed render target (s5.10) copied to the same layout as integers with an
++    // exponent bias of 10 scales each value by 1024 into its own raw 16 bits, which games use to
++    // build data bit by bit on the GPU (such as DXT blocks of terrain textures). The conversion
++    // path would clamp those values as normalized and saturate them, so copy the raw bits.
++    const xenos::SurfaceNumberFormat dest_number = rb_copy_dest_info.copy_dest_number;
++    const bool raw_integer_copy =
++        exp_bias == 10 &&
++        (dest_number == xenos::SurfaceNumberFormat::kSignedInteger ||
++         dest_number == xenos::SurfaceNumberFormat::kUnsignedInteger) &&
++        ((color_info.color_format == xenos::ColorRenderTargetFormat::k_16_16 &&
++          dest_format == xenos::TextureFormat::k_16_16) ||
++         (color_info.color_format == xenos::ColorRenderTargetFormat::k_16_16_16_16 &&
++          dest_format == xenos::TextureFormat::k_16_16_16_16));
++    info_out.raw_integer_copy = raw_integer_copy;
++    if (raw_integer_copy) {
++      exp_bias = 0;
++    } else if ((fixed_rg16_truncated_to_minus_1_to_1 &&
+          color_info.color_format == xenos::ColorRenderTargetFormat::k_16_16) ||
+         (fixed_rgba16_truncated_to_minus_1_to_1 &&
+          color_info.color_format == xenos::ColorRenderTargetFormat::k_16_16_16_16)) {
+@@ -970,9 +987,10 @@ ResolveCopyShaderIndex ResolveRequest::GetCopyShader(u32 draw_resolution_scale_x
+   if (is_depth ||
+       (!copy_dest_info.copy_dest_exp_bias &&
+        xenos::IsSingleCopySampleSelected(copy_dest_coordinate_info.copy_sample_select) &&
+-       xenos::IsColorResolveFormatBitwiseEquivalent(
+-           static_cast<xenos::ColorRenderTargetFormat>(color_edram_info.format),
+-           static_cast<xenos::ColorFormat>(copy_dest_info.copy_dest_format)))) {
++       (raw_integer_copy ||
++        xenos::IsColorResolveFormatBitwiseEquivalent(
++            static_cast<xenos::ColorRenderTargetFormat>(color_edram_info.format),
++            static_cast<xenos::ColorFormat>(copy_dest_info.copy_dest_format))))) {
+     if (edram_info.msaa_samples >= xenos::MSAASamples::k4X) {
+       shader = source_is_64bpp ? ResolveCopyShaderIndex::kFast64bpp4xMSAA
+                                : ResolveCopyShaderIndex::kFast32bpp4xMSAA;
+diff --git a/src/gpu/xenos/draw_state.h b/src/gpu/xenos/draw_state.h
+index 8a367f4a..43b3c40d 100644
+--- a/src/gpu/xenos/draw_state.h
++++ b/src/gpu/xenos/draw_state.h
+@@ -591,6 +591,12 @@ struct REX_GPU_XENOS_API ResolveRequest {
+   u32 copy_dest_extent_start;
+   u32 copy_dest_extent_length;
+ 
++  /**
++   * A 16-bit fixed render target copied as integers with an exponent bias of 10, which keeps its
++   * raw bits: copied bitwise.
++   */
++  bool raw_integer_copy = false;
++
+   /** The clear shaders always write to a uint4 view of EDRAM. */
+   u32 rb_depth_clear;
+   u32 rb_color_clear;
+diff --git a/src/gpu/xenos/host/d3d12/d3d12_presenter.cpp b/src/gpu/xenos/host/d3d12/d3d12_presenter.cpp
+index 7be20116..d45b5dde 100644
+--- a/src/gpu/xenos/host/d3d12/d3d12_presenter.cpp
++++ b/src/gpu/xenos/host/d3d12/d3d12_presenter.cpp
+@@ -235,7 +235,9 @@ bool D3D12Presenter::DriverRefreshGuestOutput(
+     guest_output_resource_new_desc.SampleDesc.Count = 1;
+     guest_output_resource_new_desc.SampleDesc.Quality = 0;
+     guest_output_resource_new_desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+-    guest_output_resource_new_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
++    // Render target too, so the native renderer (rex/gpu/native_output.h) can draw into it.
++    guest_output_resource_new_desc.Flags =
++        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+     if (FAILED(device->CreateCommittedResource(
+             &objects::kHeapPropertiesDefault, provider_.GetHeapFlagCreateNotZeroed(),
+             &guest_output_resource_new_desc, kGuestOutputInternalState, nullptr,
+diff --git a/src/gpu/xenos/host/d3d12/d3d12_provider.cpp b/src/gpu/xenos/host/d3d12/d3d12_provider.cpp
+index ef89c7c8..a4e88853 100644
+--- a/src/gpu/xenos/host/d3d12/d3d12_provider.cpp
++++ b/src/gpu/xenos/host/d3d12/d3d12_provider.cpp
+@@ -9,6 +9,7 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <atomic>
+ #include <cstdlib>
+ 
+ #include <rex/assert.h>
+@@ -228,20 +229,21 @@ bool D3D12Provider::Initialize(i32 adapter_index_wanted) {
+       REXUI_WARN("Failed to enable the Direct3D 12 debug layer");
+       debug = false;
+     }
+-
+-    {
+-      Microsoft::WRL::ComPtr<ID3D12DeviceRemovedExtendedDataSettings> dred_settings;
+-      if (SUCCEEDED(pfn_d3d12_get_debug_interface_(IID_PPV_ARGS(&dred_settings)))) {
+-        dred_settings->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+-        dred_settings->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+-        REXUI_INFO("DRED (Device Removed Extended Data) enabled");
+-      } else {
+-        REXUI_WARN(
+-            "Failed to enable DRED, device removal diagnostics will be "
+-            "limited");
+-      }
++  }
++  // DRED needs no debug layer, so it has its own setting.
++  if (debug || settings_->dred.Get()) {
++    Microsoft::WRL::ComPtr<ID3D12DeviceRemovedExtendedDataSettings> dred_settings;
++    if (SUCCEEDED(pfn_d3d12_get_debug_interface_(IID_PPV_ARGS(&dred_settings)))) {
++      dred_settings->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
++      dred_settings->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
++      REXUI_INFO("DRED (Device Removed Extended Data) enabled");
++    } else {
++      REXUI_WARN(
++          "Failed to enable DRED, device removal diagnostics will be "
++          "limited");
+     }
+   }
++
+   IDXGIFactory2* dxgi_factory;
+   if (FAILED(pfn_create_dxgi_factory2_(debug ? DXGI_CREATE_FACTORY_DEBUG : 0,
+                                        IID_PPV_ARGS(&dxgi_factory)))) {
+@@ -341,6 +343,22 @@ bool D3D12Provider::Initialize(i32 adapter_index_wanted) {
+     if (settings_->break_on_warning.Get()) {
+       d3d12_info_queue->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_WARNING, TRUE);
+     }
++    // Debug layer messages go to an attached debugger only; also log them
++    // (the first few hundred), so a run without a debugger keeps them.
++    Microsoft::WRL::ComPtr<ID3D12InfoQueue1> info_queue1;
++    if (SUCCEEDED(d3d12_info_queue->QueryInterface(IID_PPV_ARGS(&info_queue1)))) {
++      DWORD cookie = 0;
++      info_queue1->RegisterMessageCallback(
++          [](D3D12_MESSAGE_CATEGORY, D3D12_MESSAGE_SEVERITY severity, D3D12_MESSAGE_ID id,
++             LPCSTR description, void*) {
++            static std::atomic<u32> logged{0};
++            if (severity > D3D12_MESSAGE_SEVERITY_WARNING || logged.fetch_add(1) >= 200) return;
++            REXGPU_ERROR("D3D12 debug layer ({} {}): {}",
++                         severity == D3D12_MESSAGE_SEVERITY_WARNING ? "warning" : "error",
++                         static_cast<int>(id), description);
++          },
++          D3D12_MESSAGE_CALLBACK_FLAG_NONE, nullptr, &cookie);
++    }
+     d3d12_info_queue->Release();
+   }
+ 
+@@ -418,6 +436,13 @@ bool D3D12Provider::Initialize(i32 adapter_index_wanted) {
+           device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS2, &options2, sizeof(options2)))) {
+     programmable_sample_positions_tier_ = options2.ProgrammableSamplePositionsTier;
+   }
++  coarsest_shading_ = 1;
++  D3D12_FEATURE_DATA_D3D12_OPTIONS6 options6;
++  if (SUCCEEDED(
++          device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS6, &options6, sizeof(options6))) &&
++      options6.VariableShadingRateTier != D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED) {
++    coarsest_shading_ = options6.AdditionalShadingRatesSupported ? 4 : 2;
++  }
+   D3D12_FEATURE_DATA_D3D12_OPTIONS8 options8;
+   if (SUCCEEDED(
+           device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS8, &options8, sizeof(options8)))) {
+diff --git a/src/gpu/xenos/host/d3d12/d3d12_provider.h b/src/gpu/xenos/host/d3d12/d3d12_provider.h
+index 5a4855d8..940f478a 100644
+--- a/src/gpu/xenos/host/d3d12/d3d12_provider.h
++++ b/src/gpu/xenos/host/d3d12/d3d12_provider.h
+@@ -95,6 +95,11 @@ class D3D12Provider : public GraphicsProvider {
+   }
+   bool IsRasterizerOrderedViewSupported() const { return rasterizer_ordered_views_supported_; }
+   bool IsAlphaBlendFactorSupported() const { return alpha_blend_factor_supported_; }
++  /**
++   * The most pixels across that can share one run of the pixel shader, set for whole draws with
++   * ID3D12GraphicsCommandList5::RSSetShadingRate: 4, 2, or 1 without support.
++   */
++  u32 GetCoarsestShading() const { return coarsest_shading_; }
+   /** Whether RSSetDepthBias and D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS are usable. */
+   bool IsDynamicDepthBiasSupported() const { return dynamic_depth_bias_supported_; }
+   D3D12_RESOURCE_BINDING_TIER GetResourceBindingTier() const { return resource_binding_tier_; }
+@@ -176,6 +181,7 @@ class D3D12Provider : public GraphicsProvider {
+   bool rasterizer_ordered_views_supported_;
+   bool alpha_blend_factor_supported_;
+   bool dynamic_depth_bias_supported_;
++  u32 coarsest_shading_;
+   bool unaligned_block_textures_supported_;
+ };
+ 
+diff --git a/src/gpu/xenos/host/d3d12/d3d12_settings.h b/src/gpu/xenos/host/d3d12/d3d12_settings.h
+index 2a5c4190..f17dd393 100644
+--- a/src/gpu/xenos/host/d3d12/d3d12_settings.h
++++ b/src/gpu/xenos/host/d3d12/d3d12_settings.h
+@@ -55,6 +55,10 @@ class D3D12Settings : public SettingOwner {
+   REX_SETTING(bool, tiled_shared_memory, true, "Use tiled shared memory", kRequiresRestart);
+   REX_SETTING(bool, allow_tearing, true, "Allow variable refresh rate and tearing");
+   REX_SETTING(bool, debug, false, "Enable Direct3D 12 and DXGI debug layer", kInitOnly);
++  REX_SETTING(bool, dred, false,
++              "Record Device Removed Extended Data (breadcrumbs, page faults) to log GPU "
++              "hangs; on with debug. Works without the debug layer installed",
++              kInitOnly);
+   REX_SETTING(bool, break_on_error, false, "Break on Direct3D 12 validation errors");
+   REX_SETTING(bool, break_on_warning, false, "Break on Direct3D 12 validation warnings");
+   REX_SETTING(i32, queue_priority, 1,
+diff --git a/src/gpu/xenos/host/presenter.cpp b/src/gpu/xenos/host/presenter.cpp
+index bbe01cfc..0ade5e96 100644
+--- a/src/gpu/xenos/host/presenter.cpp
++++ b/src/gpu/xenos/host/presenter.cpp
+@@ -15,6 +15,7 @@
+ #include <utility>
+ 
+ #include <rex/assert.h>
++#include <rex/gpu/native_output.h>
+ #include <rex/logging/log_category.h>
+ #include <rex/ui/window.h>
+ #include <rex/platform.h>
+@@ -290,6 +291,23 @@ bool Presenter::RefreshGuestOutput(
+   return is_active;
+ }
+ 
++std::pair<u32, u32> Presenter::GetSurfaceSize() const {
++  const u64 surface_size = surface_size_shared_.load(std::memory_order_relaxed);
++  return {static_cast<u32>(surface_size >> 32), static_cast<u32>(surface_size)};
++}
++
++std::pair<u32, u32> Presenter::GetGuestOutputSizeInSurface(u32 display_aspect_ratio_x,
++                                                           u32 display_aspect_ratio_y) const {
++  const auto [surface_width, surface_height] = GetSurfaceSize();
++  if (!surface_width || !surface_height || !display_aspect_ratio_x || !display_aspect_ratio_y) {
++    return {0, 0};
++  }
++  const PresentRect rect =
++      ComputePresentRect(surface_width, surface_height, display_aspect_ratio_x,
++                         display_aspect_ratio_y, 0, 0, false, driver_.present_letterbox.Get());
++  return {rect.width, rect.height};
++}
++
+ void Presenter::AddOverlayLayer(gpu::IOverlayLayer* layer, size_t z_order) {
+   REX_ASSERT(layer != nullptr);
+   bool drawers_were_empty = overlay_layers_.empty();
+@@ -383,6 +401,9 @@ std::unique_lock<std::mutex> Presenter::ConsumeGuestOutput(
+     desired_acquired_and_ready =
+         (old_acquired_and_ready & ~static_cast<u32>(3)) | (old_acquired_and_ready >> 2);
+   }
++  if (old_acquired_and_ready != desired_acquired_and_ready) {
++    CountPresentedFrame();
++  }
+   u32 mailbox_index = desired_acquired_and_ready & 3;
+   const GuestOutputProperties& properties = guest_output_properties_[mailbox_index];
+   mailbox_index_or_max_if_inactive_out = properties.IsActive() ? mailbox_index : UINT32_MAX;
+@@ -566,6 +587,7 @@ void Presenter::DisconnectPaintingFromSurfaceFromUIThread(SurfacePaintConnection
+   surface_paint_connection_has_implicit_vsync_ = false;
+   surface_width_in_paint_connection_ = 0;
+   surface_height_in_paint_connection_ = 0;
++  surface_size_shared_.store(0, std::memory_order_relaxed);
+ }
+ 
+ void Presenter::UpdateSurfacePaintConnectionFromUIThread(bool* repaint_needed_out,
+@@ -605,6 +627,8 @@ void Presenter::UpdateSurfacePaintConnectionFromUIThread(bool* repaint_needed_ou
+           surface_paint_connection_has_implicit_vsync_ = is_vsync_implicit;
+           surface_width_in_paint_connection_ = surface_width;
+           surface_height_in_paint_connection_ = surface_height;
++          surface_size_shared_.store(static_cast<u64>(surface_width) << 32 | surface_height,
++                                     std::memory_order_relaxed);
+           if (!is_reconnect) {
+             *repaint_needed_out = true;
+           }
+diff --git a/src/gpu/xenos/host/presenter.h b/src/gpu/xenos/host/presenter.h
+index b7474260..80459068 100644
+--- a/src/gpu/xenos/host/presenter.h
++++ b/src/gpu/xenos/host/presenter.h
+@@ -149,6 +149,19 @@ class REX_GPU_XENOS_API Presenter : public gpu::IPresenter {
+       u32 display_aspect_ratio_y,
+       rex::MoveOnlyFunction<bool(GuestOutputRefreshContext& context)> refresher);
+ 
++  /**
++   * Returns the size the guest output is shown at in the surface, for any thread.
++   *
++   * @param display_aspect_ratio_x Display aspect ratio numerator.
++   * @param display_aspect_ratio_y Display aspect ratio denominator.
++   * @return Width and height in surface pixels, zeros while no surface is connected.
++   */
++  std::pair<u32, u32> GetGuestOutputSizeInSurface(u32 display_aspect_ratio_x,
++                                                  u32 display_aspect_ratio_y) const;
++
++  /** Returns the surface's width and height, zeros while none is connected, for any thread. */
++  std::pair<u32, u32> GetSurfaceSize() const;
++
+   void AddOverlayLayer(gpu::IOverlayLayer* layer, size_t z_order) override;
+   void RemoveOverlayLayer(gpu::IOverlayLayer* layer) override;
+ 
+@@ -546,6 +559,8 @@ class REX_GPU_XENOS_API Presenter : public gpu::IPresenter {
+   /** Modifiable only by the UI thread, readable by the painting thread. */
+   u32 surface_width_in_paint_connection_ = 0;
+   u32 surface_height_in_paint_connection_ = 0;
++  /** The same size (width in the high half) for threads that don't paint. */
++  std::atomic<u64> surface_size_shared_{0};
+ 
+   /**
+    * Set by the UI or guest output thread before host_->RequestPaint() when an extra paint,
+diff --git a/src/gpu/xenos/pipeline/texture/cache.cpp b/src/gpu/xenos/pipeline/texture/cache.cpp
+index 8f921483..ad4f4b38 100644
+--- a/src/gpu/xenos/pipeline/texture/cache.cpp
++++ b/src/gpu/xenos/pipeline/texture/cache.cpp
+@@ -10,6 +10,8 @@
+  */
+ 
+ #include <algorithm>
++#include <mutex>
++#include <unordered_set>
+ #include <cstdint>
+ #include <iterator>
+ #include <utility>
+diff --git a/src/gpu/xenos/xenos_graphics_driver_base.cpp b/src/gpu/xenos/xenos_graphics_driver_base.cpp
+index 0a70a47c..76edd4e0 100644
+--- a/src/gpu/xenos/xenos_graphics_driver_base.cpp
++++ b/src/gpu/xenos/xenos_graphics_driver_base.cpp
+@@ -277,13 +277,22 @@ void XenosGraphicsDriverBase::EnableReadPointerWriteBack(u32 ptr, u32 block_size
+ FrameStatus XenosGraphicsDriverBase::WaitForFrame(u32 timeout_ms) {
+   std::unique_lock lock(frame_mutex_);
+   frame_signal_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+-                         [this] { return swap_count_ != swap_seen_; });
++                         [this] { return swap_count_ != swap_seen_ || image_between_swaps_; });
+   FrameStatus status;
+   status.new_frame = swap_count_ != swap_seen_;
+   swap_seen_ = swap_count_;
++  image_between_swaps_ = false;
+   return status;
+ }
+ 
++void XenosGraphicsDriverBase::NotifyImageBetweenSwaps() {
++  {
++    std::lock_guard lock(frame_mutex_);
++    image_between_swaps_ = true;
++  }
++  frame_signal_.notify_all();
++}
++
+ void XenosGraphicsDriverBase::NotifySwap() {
+   {
+     std::lock_guard lock(frame_mutex_);
+diff --git a/src/gpu/xenos/xenos_graphics_driver_base.h b/src/gpu/xenos/xenos_graphics_driver_base.h
+index 4892b3eb..d5d36bc8 100644
+--- a/src/gpu/xenos/xenos_graphics_driver_base.h
++++ b/src/gpu/xenos/xenos_graphics_driver_base.h
+@@ -100,6 +100,12 @@ class REX_GPU_XENOS_API XenosGraphicsDriverBase : public IXenosGraphicsDriver,
+   /** Reports a finished swap to WaitForFrame. Command processor thread only. */
+   void NotifySwap();
+ 
++  /**
++   * Wakes WaitForFrame for an image between two swaps (see rex/gpu/native_output.h), which isn't
++   * a new frame of the title. Command processor thread only.
++   */
++  void NotifyImageBetweenSwaps();
++
+   xenos::RegisterFile* GetRegisterFile() { return &register_file_; }
+   CommandProcessor* GetCommandProcessor() const { return command_processor_.get(); }
+ 
+@@ -186,6 +192,7 @@ class REX_GPU_XENOS_API XenosGraphicsDriverBase : public IXenosGraphicsDriver,
+   std::condition_variable frame_signal_;
+   u64 swap_count_ = 0;
+   u64 swap_seen_ = 0;
++  bool image_between_swaps_ = false;
+ };
+ 
+ }  // namespace rex::gpu
+diff --git a/include/rex/gpu/native_output.h b/include/rex/gpu/native_output.h
+new file mode 100644
+index 00000000..4880cf79
+--- /dev/null
++++ b/include/rex/gpu/native_output.h
+@@ -0,0 +1,187 @@
++#pragma once
++
++// Native guest output: lets the game draw the presented frame itself through
++// the native-render RHI (rex/gpu/native_rhi.h) instead of the emulated GPU.
++//
++// Each swap, the active graphics backend calls the registered renderer with
++// a frame context. The renderer returns true when it drew the frame (the
++// emulated output is then skipped) or false to let the emulated renderer
++// present as usual, which is also the automatic fallback.
++//
++// A post-processor can also run over the emulated output, for effects that
++// work on the finished image (sharpening, anti-aliasing, ambient occlusion).
++//
++// Design ported from the Skate 3 Recomp ReXGlue fork (BSD-3-Clause,
++// Copyright (c) 2026 Tom Clay), reduced to the game-independent parts.
++
++#include <cstdint>
++
++#include <rex/gpu/native_rhi.h>
++#include <rex/platform.h>
++
++namespace rex::gpu {
++
++enum class NativeOutputBackend : uint32_t {
++  kUnknown = 0,
++  kD3D12,
++  kVulkan,
++};
++
++// Per-frame context handed to the renderer and the post-processor. All GPU
++// access goes through the RHI; the backend owns the device and the frame's
++// command recording.
++struct NativeOutputContext {
++  NativeOutputBackend backend = NativeOutputBackend::kUnknown;
++  uint32_t guest_output_width = 0;
++  uint32_t guest_output_height = 0;
++  uint32_t display_width = 0;
++  uint32_t display_height = 0;
++  // Size of the emulated image, which fills guest_output from its top left
++  // corner. Smaller than guest_output only when the game asked for a window
++  // sized output (SetNativeOutputWindowSized).
++  uint32_t emulated_width = 0;
++  uint32_t emulated_height = 0;
++  // Size of the window's drawable area, black bars included; 0 if unknown.
++  uint32_t window_width = 0;
++  uint32_t window_height = 0;
++  // Stable for the lifetime of the graphics system.
++  nrhi::Device* device = nullptr;
++  // Valid only during the callback.
++  nrhi::Cmd* cmd = nullptr;
++  // The presenter's output image. Arrives in nrhi::ResourceState::kGuestOutput
++  // (kCommon on the very first frame) and must be returned to kGuestOutput.
++  nrhi::Texture* guest_output = nullptr;
++  // The guest's display gamma ramp, which the presenter applies to the
++  // emulated output before the post processor runs (a native image drawn
++  // over it must apply the ramp itself). Valid only during the callback.
++  // 8:8:8:8 front buffers use the table: 256 entries, 10 bits each, blue in
++  // the low bits (DC_LUT_30_COLOR). 2:10:10:10 ones use the piecewise-linear
++  // ramp: 128 x RGB DC_LUT_PWL_DATA.
++  const uint32_t* gamma_ramp_table = nullptr;
++  const uint32_t* gamma_ramp_pwl = nullptr;
++  bool gamma_ramp_pwl_active = false;
++  // A frame shown between two guest swaps (see SetNativeFrameTimer). There is
++  // no emulated image: guest_output holds an older frame, and the post
++  // processor must fill all of it.
++  bool between_swaps = false;
++};
++
++// Context for the resolve handler: runs on the GPU thread right after the
++// emulated GPU executes a resolve (an EDRAM copy to memory), in command
++// order. Guest GPU memory then holds exactly what the guest's commands up to
++// that point produced, so a native pass recorded here reads matching data
++// (a pass recorded at the swap may already see the next frame's writes).
++struct NativeResolveContext {
++  NativeOutputBackend backend = NativeOutputBackend::kUnknown;
++  nrhi::Device* device = nullptr;
++  // Valid only during the callback. Records into the emulated GPU's command
++  // list; the backend restores its own state afterwards.
++  nrhi::Cmd* cmd = nullptr;
++  uint32_t written_address = 0;  // physical address the resolve wrote
++  uint32_t written_length = 0;   // bytes
++  uint32_t copy_dest_info = 0;   // RB_COPY_DEST_INFO (format, red/blue swap)
++};
++
++// Context for the draw observer: runs on the GPU thread as the emulated GPU
++// reaches each draw, in command order, before it is executed. The register
++// values are what the draw really uses, including state the guest's own D3D
++// bookkeeping doesn't keep in one place.
++struct NativeDrawContext {
++  uint32_t primitive = 0;    // xenos::PrimitiveType
++  uint32_t index_count = 0;  // indices, or vertices for non-indexed draws
++  // Valid only during the callback, host byte order:
++  const uint32_t* fetch_constants = nullptr;  // 32 groups of 6 dwords
++  const uint32_t* float_constants = nullptr;  // 512 float4: vertex 0-255, pixel 256-511
++  // The vertex shader microcode the draw runs (host byte order), as patched
++  // by the guest's Direct3D for the current vertex declaration. Owned by the
++  // GPU's shader cache, so it stays valid after the callback.
++  const uint32_t* vertex_ucode = nullptr;
++  uint32_t vertex_ucode_dwords = 0;
++  uint64_t vertex_ucode_hash = 0;
++  uint32_t stencil_ref_mask = 0;     // RB_STENCILREFMASK: ref, mask, write mask
++  uint32_t stencil_ref_mask_bf = 0;  // RB_STENCILREFMASK_BF (back faces)
++  uint32_t pa_su_sc_mode_cntl = 0;   // PA_SU_SC_MODE_CNTL: culling and front face
++  uint32_t pa_su_vtx_cntl = 0;       // PA_SU_VTX_CNTL: pixel center convention
++  uint32_t rb_colorcontrol = 0;      // RB_COLORCONTROL: alpha test, alpha to mask
++  uint32_t rb_alpha_ref = 0;         // RB_ALPHA_REF: float bits
++  uint32_t rb_surface_info = 0;      // RB_SURFACE_INFO: bits 16-17 MSAA samples
++  uint32_t rb_color_mask = 0;        // RB_COLOR_MASK: RGBA write bits, 4 per target
++  uint32_t rb_blendcontrol0 = 0;     // RB_BLENDCONTROL0: render target 0 blend factors and ops
++  uint32_t vertex_booleans = 0;      // the first 32 boolean constants of each shader stage
++  uint32_t pixel_booleans = 0;
++  // The polygon offset, as a D3D12 depth bias for a 32-bit float depth buffer. The slope's
++  // part is for the guest's resolution.
++  int32_t depth_bias = 0;
++  float depth_bias_slope_scaled = 0.0f;
++};
++
++using NativeOutputRenderer = bool (*)(const NativeOutputContext& context, void* user_data);
++using NativeDrawObserver = void (*)(const NativeDrawContext& context, void* user_data);
++// Returns true when nothing needs what the emulated GPU draws into this target, because
++// the native renderer draws it itself. surface_info: RB_SURFACE_INFO. The backend then
++// leaves out its draws and copies, but still brings the draws' vertices up to date in the
++// GPU's copy of guest memory and calls the resolve handler. GPU thread.
++using NativeTargetFilter = bool (*)(uint32_t surface_info, void* user_data);
++using NativeResolveHandler = void (*)(const NativeResolveContext& context, void* user_data);
++using NativeOutputPostProcessor = void (*)(const NativeOutputContext& context, void* user_data);
++// Microseconds until the game wants to show a frame between two guest swaps:
++// 0 or less when it's due, kNoNativeFrame when it wants none.
++using NativeFrameTimer = int64_t (*)(void* user_data);
++inline constexpr int64_t kNoNativeFrame = INT64_MAX;
++
++// Game side: register (or clear with nullptr) the renderer / post-processor.
++REX_API void SetNativeOutputRenderer(NativeOutputRenderer renderer, void* user_data);
++REX_API void SetNativeOutputPostProcessor(NativeOutputPostProcessor post_processor,
++                                              void* user_data);
++REX_API void SetNativeResolveHandler(NativeResolveHandler handler, void* user_data);
++REX_API void SetNativeDrawObserver(NativeDrawObserver observer, void* user_data);
++// D3D12 only.
++REX_API void SetNativeTargetFilter(NativeTargetFilter filter, void* user_data);
++// For frame rates above the guest's. The GPU thread asks the timer between
++// guest commands and while it waits for them; when a frame is due, it runs the
++// post-processor with between_swaps set and presents the result. D3D12 only.
++REX_API void SetNativeFrameTimer(NativeFrameTimer timer, void* user_data);
++// Microseconds a guest swap that came early should wait, so frames follow each other
++// evenly; 0 or less to go on. The frames due until then are still shown. D3D12 only.
++REX_API void SetNativeSwapTimer(NativeFrameTimer timer, void* user_data);
++// While true, guest_output has the size the image is shown at in the window
++// (at least the emulated image's size), so native drawing isn't rescaled on
++// its way to the screen. The emulated image still has its own size and covers
++// only guest_output's top left corner: the post-processor must fill the whole
++// output, from that image or its own. Ignored without a post-processor, and by
++// backends other than D3D12.
++REX_API void SetNativeOutputWindowSized(bool window_sized);
++// The aspect ratio to show the output at, from the next frame on; replaces the
++// guest's and gpu.xenos.present_aspect's. 0:0 gives those back. D3D12 only.
++REX_API void SetNativeOutputAspect(uint32_t width, uint32_t height);
++
++// Backend side.
++REX_API bool HasNativeOutputRenderer();
++REX_API bool TryRenderNativeOutput(const NativeOutputContext& context);
++REX_API bool HasNativeOutputPostProcessor();
++REX_API bool IsNativeOutputWindowSized();
++// Returns false, leaving both alone, when no aspect ratio is set.
++REX_API bool GetNativeOutputAspect(uint32_t& width, uint32_t& height);
++REX_API void InvokeNativeOutputPostProcessor(const NativeOutputContext& context);
++REX_API bool HasNativeResolveHandler();
++REX_API void InvokeNativeResolveHandler(const NativeResolveContext& context);
++REX_API int64_t MicrosecondsToNativeFrame();
++REX_API int64_t MicrosecondsToNativeSwap();
++REX_API void CountPresentedFrame();
++
++// How many new images (guest swaps and frames between them) were presented to
++// the window since the last call, and the times between two of them.
++struct PresentedFrames {
++  uint32_t count = 0;
++  int64_t shortest_us = 0;
++  int64_t longest_us = 0;
++};
++REX_API PresentedFrames TakePresentedFrames();
++REX_API bool HasNativeDrawObserver();
++REX_API void InvokeNativeDrawObserver(const NativeDrawContext& context);
++REX_API bool IsTargetDrawnNatively(uint32_t surface_info);
++
++// True while the renderer drew the last presented frame.
++REX_API bool IsNativeOutputActive();
++
++}  // namespace rex::gpu
+diff --git a/include/rex/gpu/native_rhi.h b/include/rex/gpu/native_rhi.h
+new file mode 100644
+index 00000000..829dc136
+--- /dev/null
++++ b/include/rex/gpu/native_rhi.h
+@@ -0,0 +1,695 @@
++#pragma once
++
++// Native-render RHI (ported from the Skate 3 Recomp ReXGlue fork, BSD-3-Clause,
++// Copyright (c) 2026 Tom Clay). The backend abstraction the app-side native scene
++// renderer draws through. One implementation per SDK graphics backend
++// (d3d12/native_rhi_d3d12.cpp, vulkan/native_rhi_vulkan.cpp), each built on
++// that backend's command processor (deferred command list, barrier queue,
++// submission counters).
++//
++// The semantics deliberately mirror the D3D12 model the scene renderer was
++// written against: explicit resource states, latched command state, a
++// binding model of root constants + texture tables + direct buffer binds;
++// so the D3D12 backend is a thin passthrough and the Vulkan backend owns all
++// translation (render-pass scoping, descriptor sets, layout transitions,
++// the y-flip).
++//
++// Threading contract:
++//  - Create*/Destroy*/Map/Unmap/InvalidateForRead on Device are thread-safe
++//    (async decode workers create and fill resources off-thread).
++//  - CreateTextureView / CreateGraphicsPipeline / CreateBindingLayout /
++//    CreateShader and every Cmd method are render-thread-only.
++//  - Cmd is only valid inside the native guest-output render callback.
++//
++// Alignment contract: buffer-bind offsets (SetConstantBuffer/SetBufferSrv)
++// and copy row pitches must be kRowPitchAlignment-aligned. Upload memory is
++// write-combined: never read it back; readback memory must be read through
++// InvalidateForRead.
++
++#include <cstddef>
++#include <cstdint>
++#include <functional>
++#include <vector>
++
++#include <rex/platform.h>
++
++namespace rex::gpu::nrhi {
++
++inline constexpr uint32_t kRowPitchAlignment = 256;
++inline constexpr uint32_t kBufferOffsetAlignment = 256;
++
++enum class Backend : uint32_t {
++  kD3D12,
++  kVulkan,
++};
++
++// Texture, view and vertex formats: exactly the set the scene renderer
++// uses. kR10G10B10A2 is the guest-output format on both backends (identical
++// bit layout: DXGI_FORMAT_R10G10B10A2_UNORM / VK_FORMAT_A2B10G10R10_UNORM_PACK32).
++enum class Format : uint32_t {
++  kUnknown = 0,
++  kR8G8B8A8_UNORM,
++  kR8G8B8A8_UINT,   // vertex blend indices
++  kR8_UNORM,
++  kR8G8_UNORM,
++  kB5G6R5_UNORM,
++  kR16G16_UNORM,
++  kR10G10B10A2_UNORM,
++  kR32_FLOAT,
++  kR32G32_FLOAT,
++  kR32G32B32_FLOAT,     // vertex only
++  kR32G32B32A32_FLOAT,  // vertex only
++  kD32_FLOAT,
++  kBC1_UNORM,
++  kBC2_UNORM,
++  kBC3_UNORM,
++  kBC4_UNORM,
++  kBC5_UNORM,
++  // Float color formats (HDR render targets), appended so existing values
++  // stay stable across exe/dll pairs. Both are color-renderable and
++  // blendable on every target backend (D3D12 FL11+, Vulkan core, MoltenVK);
++  // kR11G11B10_FLOAT has no alpha channel and stores no sign bits.
++  kR16G16B16A16_FLOAT,
++  kR11G11B10_FLOAT,
++  // Depth with 8 stencil bits; shader views read the depth as R32_FLOAT.
++  kD32_FLOAT_S8,
++  // Vertex input formats for translated Xenos shaders (appended).
++  kR32_UINT,         // packed normals, decoded in the shader
++  kR16G16_FLOAT,
++  kR8G8B8A8_SNORM,
++  kB8G8R8A8_UNORM,   // D3DCOLOR vertex colors
++};
++
++// Block dimensions/bytes for the copy math (1x1 for uncompressed).
++inline uint32_t FormatBlockWidth(Format format) {
++  switch (format) {
++    case Format::kBC1_UNORM:
++    case Format::kBC2_UNORM:
++    case Format::kBC3_UNORM:
++    case Format::kBC4_UNORM:
++    case Format::kBC5_UNORM:
++      return 4;
++    default:
++      return 1;
++  }
++}
++
++// D3D12-style explicit resource states; the Vulkan backend maps each to a
++// (stage mask, access mask, image layout) triple.
++enum class ResourceState : uint32_t {
++  kCommon = 0,
++  kRenderTarget,
++  kDepthWrite,
++  kPixelShaderResource,
++  kCopySource,
++  kCopyDest,
++  kGenericRead,
++  // The presenter-owned steady state of the guest output image (D3D12:
++  // the presenter's internal state constant; Vulkan: SHADER_READ_ONLY_OPTIMAL
++  // for the paint pass). The guest output texture must be returned to this
++  // state before the render callback returns.
++  kGuestOutput,
++  kUnorderedAccess,  // written by compute shaders (Cmd::RecordNative)
++};
++
++enum class HeapKind : uint32_t {
++  kDefault = 0,
++  kUpload,
++  kReadback,
++};
++
++enum class TextureKind : uint32_t {
++  k2D = 0,
++  kCube,
++  k3D,
++};
++
++// Usage flags beyond "sampled + upload destination" (always granted).
++enum TextureUsage : uint32_t {
++  kTextureUsageNone = 0,
++  kTextureUsageRenderTarget = 1u << 0,
++  kTextureUsageDepthStencil = 1u << 1,
++  kTextureUsageCopySource = 1u << 2,  // readback source
++  kTextureUsageUnorderedAccess = 1u << 3,
++};
++
++enum class ViewDimension : uint32_t {
++  k2D = 0,
++  k2DMS,
++  kCube,
++  k3D,
++};
++
++// Per-channel view swizzle (Xenos fetch-constant swizzles).
++enum class Swizzle : uint8_t {
++  kX = 0,
++  kY,
++  kZ,
++  kW,
++  kZero,
++  kOne,
++};
++
++enum class CompareFunc : uint32_t {
++  kAlways = 0,
++  kLess,
++  kLessEqual,
++  kEqual,
++  kGreater,
++  kGreaterEqual,
++  kNever,
++  kNotEqual,
++};
++
++enum class CullMode : uint32_t {
++  kNone = 0,
++  kFront,
++  kBack,
++};
++
++enum class BlendFactor : uint32_t {
++  kZero = 0,
++  kOne,
++  kSrcAlpha,
++  kInvSrcAlpha,
++  kSrcColor,
++  kInvSrcColor,
++  kDstColor,
++  kInvDstColor,
++  kDstAlpha,
++  kInvDstAlpha,
++  kSrcAlphaSaturate,
++};
++
++enum class BlendOp : uint32_t {
++  kAdd = 0,
++  kMin,
++  kSubtract,     // src - dst
++  kRevSubtract,  // dst - src
++  kMax,
++};
++
++enum class PrimitiveTopology : uint32_t {
++  kTriangleList = 0,
++  kTriangleStrip,
++};
++
++enum class Filter : uint32_t {
++  kPoint = 0,
++  kLinear,
++  kAnisotropic,
++};
++
++enum class AddressMode : uint32_t {
++  kWrap = 0,
++  kClamp,
++  kMirror,
++  kBorderBlack,  // transparent black outside the texture
++  kBorderWhite,  // opaque white outside the texture
++};
++
++enum class ShaderStage : uint32_t {
++  kVertex = 0,
++  kPixel,
++  kGeometry,  // appended; D3D12 only for now
++};
++
++// Shader visibility of a binding parameter (D3D12 root-parameter visibility /
++// Vulkan stage flags).
++enum class Visibility : uint32_t {
++  kAll = 0,
++  kVertex,
++  kPixel,
++};
++
++// ---------------------------------------------------------------------------
++// Opaque handles. Created and destroyed only through Device; destruction is
++// always deferred against the submission timeline.
++// ---------------------------------------------------------------------------
++
++class Buffer {
++ public:
++  virtual uint64_t size() const = 0;
++
++ protected:
++  virtual ~Buffer() = default;
++};
++
++class Texture {
++ public:
++  virtual uint32_t width() const = 0;
++  virtual uint32_t height() const = 0;
++  virtual Format format() const = 0;
++
++ protected:
++  virtual ~Texture() = default;
++};
++
++class TextureView {
++ protected:
++  virtual ~TextureView() = default;
++};
++
++class BindingLayout {
++ protected:
++  virtual ~BindingLayout() = default;
++};
++
++class SamplerTable {
++ protected:
++  virtual ~SamplerTable() = default;
++};
++
++class Shader {
++ protected:
++  virtual ~Shader() = default;
++};
++
++class Pipeline {
++ protected:
++  virtual ~Pipeline() = default;
++};
++
++// ---------------------------------------------------------------------------
++// Descriptors.
++// ---------------------------------------------------------------------------
++
++// Binding classes a buffer will be used with. kFull is the historical
++// default (constant buffer / buffer SRV / vertex / index / copy source).
++// Narrower classes let backends drop the descriptor-window padding that only
++// dynamic-offset constant/SRV binds need, and request narrower usage.
++enum class BufferBindClass : uint32_t {
++  kFull,
++  kVertexIndex,  // vertex/index binds and copy source only
++  kCopySrc,      // copy source only (texture upload staging)
++};
++
++struct BufferDesc {
++  uint64_t size = 0;
++  HeapKind heap = HeapKind::kDefault;
++  BufferBindClass bind_class = BufferBindClass::kFull;
++};
++
++struct TextureDesc {
++  TextureKind kind = TextureKind::k2D;
++  uint32_t width = 1;
++  uint32_t height = 1;
++  uint32_t depth = 1;       // k3D only
++  uint32_t mip_levels = 1;
++  uint32_t sample_count = 1;
++  Format format = Format::kUnknown;
++  uint32_t usage = kTextureUsageNone;  // TextureUsage bits
++  ResourceState initial_state = ResourceState::kCopyDest;
++  // Optimized clear value for render/depth targets (D3D12 fast clears).
++  float clear_color[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++  float clear_depth = 1.0f;
++};
++
++struct TextureViewDesc {
++  ViewDimension dimension = ViewDimension::k2D;
++  // kUnknown = the texture's own format (D32_FLOAT textures are viewed as
++  // R32_FLOAT automatically).
++  Format format = Format::kUnknown;
++  uint32_t base_mip = 0;
++  uint32_t mip_levels = ~0u;  // ~0u = all remaining
++  Swizzle swizzle[4] = {Swizzle::kX, Swizzle::kY, Swizzle::kZ, Swizzle::kW};
++};
++
++enum class BindingParamKind : uint32_t {
++  // 32-bit root constants (register b<slot>). One per layout at most. On
++  // Vulkan this is backed by an internal per-draw ring UBO.
++  kConstants = 0,
++  // Constant buffer bound by (buffer, offset).
++  kConstantBuffer,
++  // Read-only structured/raw buffer bound by (buffer, offset).
++  kBufferSrv,
++  // Table of 1..8 sampled textures at consecutive t-registers, bound with
++  // SetTexture / SetTexturePair / SetTextures.
++  kTextureTable,
++  // Samplers at consecutive s-registers, bound with SetSamplerTable. Unlike
++  // static samplers they can change without new pipelines, and shaders can
++  // index them as an array. Must be bound before drawing.
++  kSamplerTable,
++};
++
++inline constexpr uint32_t kMaxTextureTableSize = 20;
++
++struct BindingParamDesc {
++  BindingParamKind kind = BindingParamKind::kTextureTable;
++  uint32_t shader_register = 0;   // b/t register of the first entry
++  uint32_t count = 1;             // kConstants: number of 32-bit values;
++                                  // kTextureTable: 1 or 2 textures;
++                                  // kSamplerTable: number of samplers
++  Visibility visibility = Visibility::kAll;
++  uint32_t register_space = 0;    // HLSL register space (SM 5.1+ shaders)
++};
++
++// Also describes a sampler table's entries, which ignore the register fields.
++struct StaticSamplerDesc {
++  uint32_t shader_register = 0;  // s register
++  Filter filter = Filter::kLinear;
++  AddressMode address = AddressMode::kClamp;
++  uint32_t max_anisotropy = 1;
++  uint32_t register_space = 0;   // HLSL register space (SM 5.1+ shaders)
++};
++
++inline constexpr uint32_t kMaxBindingParams = 12;
++inline constexpr uint32_t kMaxStaticSamplers = 16;
++
++struct BindingLayoutDesc {
++  BindingParamDesc params[kMaxBindingParams] = {};
++  uint32_t param_count = 0;
++  StaticSamplerDesc static_samplers[kMaxStaticSamplers] = {};
++  uint32_t static_sampler_count = 0;
++  // D3D12: whether the root signature allows an input-assembler layout.
++  bool allow_input_layout = true;
++};
++
++struct ShaderMacro {
++  const char* name = nullptr;
++  const char* value = nullptr;
++};
++
++struct ShaderDesc {
++  ShaderStage stage = ShaderStage::kVertex;
++  // Debug identity, used in compile-error logs.
++  const char* name = nullptr;
++  // HLSL source + entry point; the D3D12 backend compiles this at runtime
++  // (vs_5_0 / ps_5_0), exactly as the scene renderer always has.
++  const char* hlsl_source = nullptr;
++  const char* entry_point = nullptr;
++  const ShaderMacro* macros = nullptr;  // terminated by a {nullptr, nullptr}
++  // Prebuilt SPIR-V for the same (source, entry, macros), generated
++  // offline by the app's shader script; required by the Vulkan backend.
++  const uint32_t* spirv = nullptr;
++  size_t spirv_size_bytes = 0;
++  // Precompiled D3D12 bytecode (DXIL or DXBC). When set, the D3D12 backend
++  // uses it as-is and ignores hlsl_source.
++  const void* bytecode = nullptr;
++  size_t bytecode_size = 0;
++};
++
++struct InputElementDesc {
++  // D3D12 semantic binding.
++  const char* semantic_name = nullptr;
++  uint32_t semantic_index = 0;
++  // Vulkan input location: the element's declaration order in the VS input
++  // struct (dxc assigns locations in that order).
++  uint32_t location = 0;
++  Format format = Format::kUnknown;
++  uint32_t byte_offset = 0;
++};
++
++struct BlendStateDesc {
++  bool enable = false;
++  BlendFactor src = BlendFactor::kOne;
++  BlendFactor dst = BlendFactor::kZero;
++  BlendOp op = BlendOp::kAdd;
++  BlendFactor src_alpha = BlendFactor::kOne;
++  BlendFactor dst_alpha = BlendFactor::kZero;
++  BlendOp op_alpha = BlendOp::kAdd;
++  uint8_t write_mask = 0xF;  // RGBA bits 0..3
++};
++
++enum class StencilOp : uint32_t {
++  kKeep = 0,
++  kZero,
++  kReplace,
++  kIncrementClamp,
++  kDecrementClamp,
++  kInvert,
++  kIncrementWrap,
++  kDecrementWrap,
++};
++
++struct StencilFaceDesc {
++  CompareFunc func = CompareFunc::kAlways;
++  StencilOp fail = StencilOp::kKeep;        // stencil test fails
++  StencilOp depth_fail = StencilOp::kKeep;  // stencil passes, depth fails
++  StencilOp pass = StencilOp::kKeep;        // both pass
++};
++
++struct DepthStateDesc {
++  bool test_enable = false;
++  bool write_enable = false;
++  CompareFunc func = CompareFunc::kLess;
++  // The reference value is dynamic state (Cmd::SetStencilRef).
++  bool stencil_enable = false;
++  uint8_t stencil_read_mask = 0xFF;
++  uint8_t stencil_write_mask = 0xFF;
++  StencilFaceDesc front;
++  StencilFaceDesc back;
++};
++
++struct GraphicsPipelineDesc {
++  BindingLayout* layout = nullptr;
++  Shader* vs = nullptr;
++  Shader* ps = nullptr;  // optional: without one, only depth and stencil are written
++  // Optional, between vs and ps (expects triangle input). All shaders of a
++  // pipeline must be the same kind: HLSL-compiled, or all prebuilt bytecode.
++  Shader* gs = nullptr;
++  const InputElementDesc* input_elements = nullptr;  // nullptr = SV_VertexID
++  uint32_t input_element_count = 0;
++  uint32_t vertex_stride = 0;
++  BlendStateDesc blend;
++  DepthStateDesc depth;
++  CullMode cull = CullMode::kNone;
++  bool front_counter_clockwise = false;  // which winding is the front face
++  int32_t depth_bias = 0;                // in units of the depth format
++  float depth_bias_slope_scaled = 0.0f;
++  bool depth_clip = true;
++  Format rtv_format = Format::kUnknown;  // kUnknown = no color target
++  Format dsv_format = Format::kUnknown;  // kUnknown = no depth target
++  uint32_t sample_count = 1;
++};
++
++struct Viewport {
++  float x = 0.0f;
++  float y = 0.0f;
++  float width = 0.0f;
++  float height = 0.0f;
++  float min_depth = 0.0f;
++  float max_depth = 1.0f;
++};
++
++struct Rect {
++  int32_t left = 0;
++  int32_t top = 0;
++  int32_t right = 0;
++  int32_t bottom = 0;
++};
++
++// GPU time of the parts marked with Cmd::ProfileRegion under one name.
++struct ProfileSpan {
++  const char* name = nullptr;
++  double microseconds = 0.0;
++  uint32_t times = 0;  // how often the part was drawn
++};
++
++// ---------------------------------------------------------------------------
++// Command recording. Wraps the command processor's deferred command list for
++// the current frame; valid only inside the render callback, render thread
++// only. State latches like a D3D12 command list; SetBindingLayout resets
++// root-constant and binding state.
++// ---------------------------------------------------------------------------
++
++class Cmd {
++ public:
++  virtual void SetBindingLayout(BindingLayout* layout) = 0;
++  virtual void SetPipeline(Pipeline* pipeline) = 0;
++
++  // kConstants param. Values persist across pipeline changes within the
++  // current layout (D3D12 root-constant semantics).
++  virtual void SetRootConstants(uint32_t param, uint32_t count,
++                                const void* values,
++                                uint32_t dest_offset_in_values) = 0;
++  // offset must be kBufferOffsetAlignment-aligned.
++  virtual void SetConstantBuffer(uint32_t param, Buffer* buffer,
++                                 uint64_t offset) = 0;
++  virtual void SetBufferSrv(uint32_t param, Buffer* buffer,
++                            uint64_t offset) = 0;
++  virtual void SetTexture(uint32_t param, TextureView* view) = 0;
++  // Multi-entry kTextureTable params. Binding fewer views than the table
++  // declares leaves the tail entries at a backend fallback (white);
++  // shaders only sample declared-but-unbound slots behind flags (the old
++  // D3D12 "dangling t5" arrangement, made explicit).
++  virtual void SetTexturePair(uint32_t param, TextureView* first,
++                              TextureView* second) = 0;
++  virtual void SetTextures(uint32_t param, TextureView* const* views,
++                           uint32_t count) = 0;
++  virtual void SetSamplerTable(uint32_t param, SamplerTable* table) = 0;
++
++  // Mip 0 of each. color/depth may each be nullptr.
++  virtual void SetRenderTargets(Texture* color, Texture* depth) = 0;
++  // One mip level of a texture, without depth.
++  virtual void SetRenderTargetLevel(Texture* color, uint32_t mip) = 0;
++  virtual void ClearRenderTarget(Texture* color, const float color4[4]) = 0;
++  virtual void ClearDepth(Texture* depth, float value) = 0;
++
++  virtual void SetViewport(const Viewport& viewport) = 0;
++  virtual void SetScissor(const Rect& rect) = 0;
++
++  virtual void SetVertexBuffer(Buffer* buffer, uint64_t offset,
++                               uint32_t size_bytes, uint32_t stride) = 0;
++  // 16-bit indices (the only index format the scene uses).
++  virtual void SetIndexBuffer(Buffer* buffer, uint64_t offset,
++                              uint32_t size_bytes) = 0;
++  // 32-bit indices (translated Xenos draws).
++  virtual void SetIndexBuffer32(Buffer* buffer, uint64_t offset,
++                                uint32_t size_bytes) = 0;
++  virtual void SetPrimitiveTopology(PrimitiveTopology topology) = 0;
++
++  virtual void Draw(uint32_t vertex_count, uint32_t start_vertex) = 0;
++  virtual void DrawIndexed(uint32_t index_count, uint32_t start_index,
++                           int32_t base_vertex) = 0;
++
++  // Copies. row_pitch must be kRowPitchAlignment-aligned. width/height are
++  // the explicit footprint dims in texels (block-aligned for BC formats,
++  // exactly as the D3D12 placed footprints were built); depth is 1 except
++  // for k3D uploads. array_slice selects the cube face for kCube textures.
++  virtual void CopyBufferToTexture(Texture* dst, uint32_t mip,
++                                   uint32_t array_slice, Buffer* src,
++                                   uint64_t src_offset, uint32_t row_pitch,
++                                   uint32_t width, uint32_t height,
++                                   uint32_t depth) = 0;
++  virtual void CopyTextureToBuffer(Buffer* dst, uint64_t dst_offset,
++                                   uint32_t row_pitch, Texture* src,
++                                   uint32_t mip, uint32_t width,
++                                   uint32_t height) = 0;
++
++  // Queues a transition barrier; FlushBarriers() submits queued barriers
++  // (and, on Vulkan, ends any open render pass).
++  virtual void Barrier(Texture* texture, ResourceState before,
++                       ResourceState after) = 0;
++  virtual void FlushBarriers() = 0;
++
++  // Marks where a part of the renderer's work starts, and with it where the part before
++  // ends; nullptr ends that one only. The name must stay valid. Does nothing unless
++  // perf.gpu_timing is set. See Device::TakeProfile. D3D12 only.
++  virtual void ProfileRegion(const char* name) = 0;
++
++  // Around all the work for one picture: times it, whatever the settings. See
++  // Device::TakePictureTimes. D3D12 only.
++  virtual void StartPicture() = 0;
++  virtual void EndPicture() = 0;
++
++  // Counts the pixels that pass the depth test in the draws between the two. See
++  // Device::LastPixelCount. D3D12 only.
++  virtual void StartPixelCount() = 0;
++  virtual void EndPixelCount() = 0;
++
++  // Makes Device::GuestGpuMemory readable by shaders (orders it after the
++  // emulated renderer's writes). Call before the draws that read it.
++  virtual void PrepareGuestGpuMemoryRead() = 0;
++
++  // Stencil: the reference value for stencil tests, and a clear of a
++  // kD32_FLOAT_S8 target's stencil bits.
++  virtual void SetStencilRef(uint8_t ref) = 0;
++  virtual void ClearStencil(Texture* depth, uint8_t value) = 0;
++
++  // Runs the pixel shader once for every pixels x pixels (1, 2 or 4) in the draws from here
++  // on; edges and depth stay exact. For surfaces that need little detail. Set it back to 1
++  // after them. GPUs that can't do it use the most they can.
++  virtual void SetShadingSize(uint32_t pixels) = 0;
++
++  // For libraries that record commands themselves (FSR, DLSS): calls record with
++  // the backend's own command list (D3D12: ID3D12GraphicsCommandList*) once the
++  // commands before it are in there. That happens later, at the submission, so it must
++  // hold all it needs by value. Flush the barriers first; what was bound is lost.
++  virtual void RecordNative(std::function<void(void* command_list)> record) = 0;
++
++ protected:
++  virtual ~Cmd() = default;
++};
++
++// ---------------------------------------------------------------------------
++// Device: creation, destruction (always deferred), submission timeline.
++// Owned by the command processor; outlives every frame's Cmd.
++// ---------------------------------------------------------------------------
++
++class Device {
++ public:
++  virtual Backend backend() const = 0;
++
++  // --- thread-safe ---
++  virtual Buffer* CreateBuffer(const BufferDesc& desc) = 0;
++  virtual Texture* CreateTexture(const TextureDesc& desc) = 0;
++  // Persistent mapping is allowed (and the norm). Upload memory is
++  // write-combined: write-only, no reads.
++  virtual void* Map(Buffer* buffer) = 0;
++  virtual void Unmap(Buffer* buffer) = 0;
++  // Make GPU writes visible before reading mapped readback memory
++  // (no-op on D3D12, cache invalidate on non-coherent Vulkan memory).
++  virtual void InvalidateForRead(Buffer* buffer, uint64_t offset,
++                                 uint64_t size) = 0;
++
++  // Deferred destruction: the object dies when the current submission
++  // completes. Views/bindings referencing a destroyed object are retired by
++  // the backend. Null is allowed (no-op).
++  virtual void DestroyDeferred(Buffer* buffer) = 0;
++  virtual void DestroyDeferred(Texture* texture) = 0;
++  virtual void DestroyDeferred(TextureView* view) = 0;
++  virtual void DestroyDeferred(Pipeline* pipeline) = 0;
++  virtual void DestroyDeferred(Shader* shader) = 0;
++
++  // --- render-thread-only ---
++  virtual TextureView* CreateTextureView(Texture* texture,
++                                         const TextureViewDesc& desc) = 0;
++  virtual BindingLayout* CreateBindingLayout(const BindingLayoutDesc& desc) = 0;
++  // Lives as long as the device; there is room for a few hundred samplers.
++  // nullptr when full.
++  virtual SamplerTable* CreateSamplerTable(const StaticSamplerDesc* samplers,
++                                           uint32_t count) = 0;
++  // Returns nullptr on compile failure (details logged).
++  virtual Shader* CreateShader(const ShaderDesc& desc) = 0;
++  virtual Pipeline* CreateGraphicsPipeline(const GraphicsPipelineDesc& desc) = 0;
++
++  // Largest supported sample count <= desired for a render-target format.
++  virtual uint32_t GetSupportedSampleCount(Format format,
++                                           uint32_t desired) = 0;
++
++  // The emulated GPU's memory: the guest's 512 MB of physical memory as the
++  // emulated renderer sees it, including what it rendered and copied out
++  // (resolves), which may not be in guest RAM yet. Read-only for the native
++  // renderer: bind with Cmd::SetBufferSrv (byte offset = physical address)
++  // after Cmd::PrepareGuestGpuMemoryRead. nullptr when unavailable.
++  virtual Buffer* GuestGpuMemory() = 0;
++
++  // The command processor's monotonic submission counters: the basis of all
++  // lifetime/readback gating.
++  virtual uint64_t CurrentSubmission() const = 0;
++  virtual uint64_t CompletedSubmission() const = 0;
++
++  // GPU time spent in each marked part since the last call, as far as the GPU has
++  // finished. Render thread only.
++  virtual std::vector<ProfileSpan> TakeProfile() = 0;
++  // The same for whole pictures.
++  virtual ProfileSpan TakePictureTimes() = 0;
++  // The newest of Cmd::StartPixelCount's counts that the GPU has finished; 0 before the
++  // first. Never waits. Render thread only.
++  virtual uint64_t LastPixelCount() = 0;
++
++  // The backend's own objects, for Cmd::RecordNative (D3D12: ID3D12Device* and the
++  // view's ID3D12Resource*, without the view's swizzle). Owned by this device.
++  virtual void* NativeDevice() = 0;
++  virtual void* NativeResource(TextureView* view) = 0;
++  // Calls it when the device is about to go, with the GPU done and everything still there:
++  // the last chance to release what other libraries made with NativeDevice.
++  virtual void AtShutdown(std::function<void()> callback) = 0;
++
++ protected:
++  virtual ~Device() = default;
++};
++
++// Optional on-disk cache directory for runtime-compiled shader bytecode
++// (the D3D12 backend's D3DCompile output; backends consuming prebuilt
++// shaders ignore it). Entries are keyed by a content hash of the stage,
++// entry point, macros and full source text, so source edits miss naturally
++// and stale bytecode is never served. Set once during app startup, before
++// the first CreateShader; empty (the default) disables caching. A missing
++// or unwritable directory only costs compile time, never correctness.
++REX_API void SetShaderBytecodeCacheDirectory(const char* path);
++// The configured directory, or an empty string when caching is disabled.
++REX_API const char* GetShaderBytecodeCacheDirectory();
++
++}  // namespace rex::gpu::nrhi
+diff --git a/src/base/native_output.cpp b/src/base/native_output.cpp
+new file mode 100644
+index 00000000..a982d4ff
+--- /dev/null
++++ b/src/base/native_output.cpp
+@@ -0,0 +1,199 @@
++// Native guest output registry, shared by every graphics backend. See
++// rex/gpu/native_output.h. Lives in rexbase so the game, which does not
++// link the runtime-loaded GPU library, can register its renderer.
++
++#include <utility>
++#include <mutex>
++#include <chrono>
++#include <algorithm>
++#include <rex/gpu/native_output.h>
++
++#include <atomic>
++#include <string>
++
++namespace rex::gpu {
++namespace {
++
++std::atomic<NativeOutputRenderer> g_renderer{nullptr};
++std::atomic<void*> g_renderer_user_data{nullptr};
++std::atomic<NativeOutputPostProcessor> g_post_processor{nullptr};
++std::atomic<void*> g_post_processor_user_data{nullptr};
++std::atomic<NativeResolveHandler> g_resolve_handler{nullptr};
++std::atomic<void*> g_resolve_handler_user_data{nullptr};
++std::atomic<NativeDrawObserver> g_draw_observer{nullptr};
++std::atomic<void*> g_draw_observer_user_data{nullptr};
++std::atomic<NativeTargetFilter> g_target_filter{nullptr};
++std::atomic<void*> g_target_filter_user_data{nullptr};
++std::atomic<NativeFrameTimer> g_frame_timer{nullptr};
++std::atomic<void*> g_frame_timer_user_data{nullptr};
++std::atomic<NativeFrameTimer> g_swap_timer{nullptr};
++std::atomic<void*> g_swap_timer_user_data{nullptr};
++std::atomic<bool> g_window_sized{false};
++std::atomic<uint64_t> g_aspect{0};  // width in the high half, height in the low one
++std::atomic<bool> g_native_output_active{false};
++
++}  // namespace
++
++void SetNativeOutputRenderer(NativeOutputRenderer renderer, void* user_data) {
++  g_renderer_user_data.store(user_data, std::memory_order_release);
++  g_renderer.store(renderer, std::memory_order_release);
++  if (renderer == nullptr) {
++    g_native_output_active.store(false, std::memory_order_relaxed);
++  }
++}
++
++void SetNativeOutputPostProcessor(NativeOutputPostProcessor post_processor, void* user_data) {
++  g_post_processor_user_data.store(user_data, std::memory_order_release);
++  g_post_processor.store(post_processor, std::memory_order_release);
++}
++
++void SetNativeResolveHandler(NativeResolveHandler handler, void* user_data) {
++  g_resolve_handler_user_data.store(user_data, std::memory_order_release);
++  g_resolve_handler.store(handler, std::memory_order_release);
++}
++
++bool HasNativeResolveHandler() {
++  return g_resolve_handler.load(std::memory_order_acquire) != nullptr;
++}
++
++void InvokeNativeResolveHandler(const NativeResolveContext& context) {
++  if (const NativeResolveHandler handler = g_resolve_handler.load(std::memory_order_acquire)) {
++    handler(context, g_resolve_handler_user_data.load(std::memory_order_acquire));
++  }
++}
++
++void SetNativeDrawObserver(NativeDrawObserver observer, void* user_data) {
++  g_draw_observer_user_data.store(user_data, std::memory_order_release);
++  g_draw_observer.store(observer, std::memory_order_release);
++}
++
++void SetNativeFrameTimer(NativeFrameTimer timer, void* user_data) {
++  g_frame_timer_user_data.store(user_data, std::memory_order_release);
++  g_frame_timer.store(timer, std::memory_order_release);
++}
++
++int64_t MicrosecondsToNativeFrame() {
++  const NativeFrameTimer timer = g_frame_timer.load(std::memory_order_acquire);
++  return timer ? timer(g_frame_timer_user_data.load(std::memory_order_acquire)) : kNoNativeFrame;
++}
++
++void SetNativeSwapTimer(NativeFrameTimer timer, void* user_data) {
++  g_swap_timer_user_data.store(user_data, std::memory_order_release);
++  g_swap_timer.store(timer, std::memory_order_release);
++}
++
++int64_t MicrosecondsToNativeSwap() {
++  const NativeFrameTimer timer = g_swap_timer.load(std::memory_order_acquire);
++  return timer ? timer(g_swap_timer_user_data.load(std::memory_order_acquire)) : 0;
++}
++
++bool HasNativeDrawObserver() {
++  return g_draw_observer.load(std::memory_order_acquire) != nullptr;
++}
++
++void InvokeNativeDrawObserver(const NativeDrawContext& context) {
++  if (const NativeDrawObserver observer = g_draw_observer.load(std::memory_order_acquire)) {
++    observer(context, g_draw_observer_user_data.load(std::memory_order_acquire));
++  }
++}
++
++void SetNativeTargetFilter(NativeTargetFilter filter, void* user_data) {
++  g_target_filter_user_data.store(user_data, std::memory_order_release);
++  g_target_filter.store(filter, std::memory_order_release);
++}
++
++bool IsTargetDrawnNatively(uint32_t surface_info) {
++  const NativeTargetFilter filter = g_target_filter.load(std::memory_order_acquire);
++  return filter && filter(surface_info, g_target_filter_user_data.load(std::memory_order_acquire));
++}
++
++void SetNativeOutputWindowSized(bool window_sized) {
++  g_window_sized.store(window_sized, std::memory_order_relaxed);
++}
++
++bool IsNativeOutputWindowSized() {
++  return g_window_sized.load(std::memory_order_relaxed);
++}
++
++void SetNativeOutputAspect(uint32_t width, uint32_t height) {
++  const bool valid = width != 0 && height != 0;
++  g_aspect.store(valid ? uint64_t(width) << 32 | height : 0, std::memory_order_relaxed);
++}
++
++bool GetNativeOutputAspect(uint32_t& width, uint32_t& height) {
++  const uint64_t aspect = g_aspect.load(std::memory_order_relaxed);
++  if (!aspect) return false;
++  width = uint32_t(aspect >> 32);
++  height = uint32_t(aspect);
++  return true;
++}
++
++bool HasNativeOutputRenderer() {
++  return g_renderer.load(std::memory_order_acquire) != nullptr;
++}
++
++bool TryRenderNativeOutput(const NativeOutputContext& context) {
++  const NativeOutputRenderer renderer = g_renderer.load(std::memory_order_acquire);
++  const bool rendered =
++      renderer != nullptr &&
++      renderer(context, g_renderer_user_data.load(std::memory_order_acquire));
++  g_native_output_active.store(rendered, std::memory_order_relaxed);
++  return rendered;
++}
++
++bool HasNativeOutputPostProcessor() {
++  return g_post_processor.load(std::memory_order_acquire) != nullptr;
++}
++
++void InvokeNativeOutputPostProcessor(const NativeOutputContext& context) {
++  if (const NativeOutputPostProcessor post_processor =
++          g_post_processor.load(std::memory_order_acquire)) {
++    post_processor(context, g_post_processor_user_data.load(std::memory_order_acquire));
++  }
++}
++
++namespace {
++std::mutex g_presented_mutex;
++PresentedFrames g_presented;
++std::chrono::steady_clock::time_point g_last_presented;
++}  // namespace
++
++void CountPresentedFrame() {
++  std::lock_guard<std::mutex> lock(g_presented_mutex);
++  const auto now = std::chrono::steady_clock::now();
++  const int64_t apart =
++      std::chrono::duration_cast<std::chrono::microseconds>(now - g_last_presented).count();
++  g_last_presented = now;
++  g_presented.shortest_us = g_presented.count ? std::min(g_presented.shortest_us, apart) : apart;
++  g_presented.longest_us = g_presented.count ? std::max(g_presented.longest_us, apart) : apart;
++  ++g_presented.count;
++}
++
++PresentedFrames TakePresentedFrames() {
++  std::lock_guard<std::mutex> lock(g_presented_mutex);
++  return std::exchange(g_presented, {});
++}
++
++bool IsNativeOutputActive() {
++  return g_native_output_active.load(std::memory_order_relaxed);
++}
++
++}  // namespace rex::gpu
++
++namespace rex::gpu::nrhi {
++namespace {
++
++// Set once at startup, before any shader is created.
++std::string g_shader_bytecode_cache_dir;
++
++}  // namespace
++
++void SetShaderBytecodeCacheDirectory(const char* path) {
++  g_shader_bytecode_cache_dir = path != nullptr ? path : "";
++}
++
++const char* GetShaderBytecodeCacheDirectory() {
++  return g_shader_bytecode_cache_dir.c_str();
++}
++
++}  // namespace rex::gpu::nrhi
+diff --git a/src/gpu/xenos/d3d12/native_rhi_d3d12.cpp b/src/gpu/xenos/d3d12/native_rhi_d3d12.cpp
+new file mode 100644
+index 00000000..677de1c2
+--- /dev/null
++++ b/src/gpu/xenos/d3d12/native_rhi_d3d12.cpp
+@@ -0,0 +1,2216 @@
++// D3D12 implementation of the native-render RHI. A thin passthrough onto the
++// D3D12 command processor's deferred command list, barrier queue and
++// submission counters; the descriptor-field choices here reproduce exactly
++// what the scene renderer set when it talked to D3D12 directly, so migrating
++// the scene onto the RHI is behavior-preserving on this backend.
++
++#include "gpu/xenos/d3d12/native_rhi_d3d12.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cstdio>
++#include <cstring>
++#include <deque>
++#include <filesystem>
++#include <fstream>
++#include <condition_variable>
++#include <map>
++#include <mutex>
++#include <set>
++#include <string>
++#include <thread>
++#include <unordered_map>
++#include <unordered_set>
++#include <utility>
++#include <vector>
++
++#include <d3dcompiler.h>
++#include <dxgi1_4.h>
++
++#include "gpu/xenos/d3d12/command_processor.h"
++#include <rex/logging/log_category.h>
++#include <rex/platform/perf.h>
++#include "gpu/xenos/host/d3d12/d3d12_provider.h"
++#include "gpu/xenos/host/d3d12/d3d12_objects.h"
++
++namespace rex::gpu::d3d12 {
++namespace {
++
++using nrhi::Backend;
++using nrhi::Format;
++using nrhi::HeapKind;
++using nrhi::ResourceState;
++using nrhi::TextureKind;
++
++// ---- Shader bytecode cache ------------------------------------------------
++// D3DCompile of the scene uber shader costs whole seconds and runs on the
++// render thread during pipeline creation, which holds the first presented
++// frame (a launch black screen). Compiled DXBC is content-addressed on disk
++// (see nrhi::SetShaderBytecodeCacheDirectory): the key hashes everything
++// that affects codegen, so source edits miss naturally and entries never go
++// stale. Every failure path falls back to compiling.
++
++uint64_t Fnv1a64(const void* data, size_t size, uint64_t hash) {
++  const uint8_t* p = static_cast<const uint8_t*>(data);
++  for (size_t i = 0; i < size; ++i) {
++    hash ^= p[i];
++    hash *= 1099511628211ull;
++  }
++  return hash;
++}
++
++std::filesystem::path ShaderCachePath(const nrhi::ShaderDesc& desc,
++                                      const char* target) {
++  const char* dir = nrhi::GetShaderBytecodeCacheDirectory();
++  if (dir == nullptr || dir[0] == '\0') {
++    return {};
++  }
++  // Two independent FNV-1a streams form a 128-bit key; the terminating NUL
++  // fed with each field keeps concatenations unambiguous.
++  uint64_t h1 = 14695981039346656037ull;
++  uint64_t h2 = 0x84222325CBF29CE4ull;
++  const auto feed_str = [&](const char* s) {
++    const size_t n = std::strlen(s) + 1;
++    h1 = Fnv1a64(s, n, h1);
++    h2 = Fnv1a64(s, n, h2);
++  };
++  feed_str("nrhi-dxbc-1");  // cache format tag
++  feed_str(target);
++  feed_str(desc.entry_point != nullptr ? desc.entry_point : "");
++  if (desc.macros != nullptr) {
++    for (uint32_t i = 0; desc.macros[i].name != nullptr; ++i) {
++      feed_str(desc.macros[i].name);
++      feed_str(desc.macros[i].value != nullptr ? desc.macros[i].value : "");
++    }
++  }
++  feed_str(desc.hlsl_source != nullptr ? desc.hlsl_source : "");
++  char name[48];
++  std::snprintf(name, sizeof(name), "%016llx%016llx.dxbc",
++                static_cast<unsigned long long>(h1),
++                static_cast<unsigned long long>(h2));
++  return std::filesystem::path(dir) / name;
++}
++
++ID3DBlob* TryLoadCachedBlob(const std::filesystem::path& path) {
++  std::ifstream f(path, std::ios::binary | std::ios::ate);
++  if (!f.is_open()) {
++    return nullptr;
++  }
++  const std::streamoff size = f.tellg();
++  if (size < 8) {
++    return nullptr;
++  }
++  ID3DBlob* blob = nullptr;
++  if (FAILED(D3DCreateBlob(static_cast<SIZE_T>(size), &blob))) {
++    return nullptr;
++  }
++  f.seekg(0);
++  f.read(static_cast<char*>(blob->GetBufferPointer()),
++         static_cast<std::streamsize>(size));
++  // The DXBC container magic rejects truncated or foreign files.
++  if (!f.good() || std::memcmp(blob->GetBufferPointer(), "DXBC", 4) != 0) {
++    blob->Release();
++    return nullptr;
++  }
++  return blob;
++}
++
++void StoreCachedBlob(const std::filesystem::path& path, ID3DBlob* blob) {
++  std::error_code ec;
++  std::filesystem::create_directories(path.parent_path(), ec);
++  // Write-then-rename so a crash mid-write never leaves a truncated blob
++  // under the final name (the loader's DXBC magic check is the second line
++  // of defense). The per-process temp name keeps two instances compiling
++  // the same shader from interleaving writes.
++  std::filesystem::path tmp = path;
++  tmp += ".tmp" + std::to_string(GetCurrentProcessId());
++  {
++    std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
++    if (!f.is_open()) {
++      return;
++    }
++    f.write(static_cast<const char*>(blob->GetBufferPointer()),
++            static_cast<std::streamsize>(blob->GetBufferSize()));
++    if (!f.good()) {
++      f.close();
++      std::filesystem::remove(tmp, ec);
++      return;
++    }
++  }
++  std::filesystem::rename(tmp, path, ec);
++  if (ec) {
++    std::filesystem::remove(tmp, ec);
++  }
++}
++
++DXGI_FORMAT ToDxgi(Format format) {
++  switch (format) {
++    case Format::kR8G8B8A8_UNORM:
++      return DXGI_FORMAT_R8G8B8A8_UNORM;
++    case Format::kR8G8B8A8_UINT:
++      return DXGI_FORMAT_R8G8B8A8_UINT;
++    case Format::kR8_UNORM:
++      return DXGI_FORMAT_R8_UNORM;
++    case Format::kR8G8_UNORM:
++      return DXGI_FORMAT_R8G8_UNORM;
++    case Format::kB5G6R5_UNORM:
++      return DXGI_FORMAT_B5G6R5_UNORM;
++    case Format::kR16G16_UNORM:
++      return DXGI_FORMAT_R16G16_UNORM;
++    case Format::kR10G10B10A2_UNORM:
++      return DXGI_FORMAT_R10G10B10A2_UNORM;
++    case Format::kR16G16B16A16_FLOAT:
++      return DXGI_FORMAT_R16G16B16A16_FLOAT;
++    case Format::kR11G11B10_FLOAT:
++      return DXGI_FORMAT_R11G11B10_FLOAT;
++    case Format::kR32_FLOAT:
++      return DXGI_FORMAT_R32_FLOAT;
++    case Format::kR32G32_FLOAT:
++      return DXGI_FORMAT_R32G32_FLOAT;
++    case Format::kR32G32B32_FLOAT:
++      return DXGI_FORMAT_R32G32B32_FLOAT;
++    case Format::kR32G32B32A32_FLOAT:
++      return DXGI_FORMAT_R32G32B32A32_FLOAT;
++    case Format::kD32_FLOAT:
++      return DXGI_FORMAT_D32_FLOAT;
++    case Format::kD32_FLOAT_S8:
++      return DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
++    case Format::kBC1_UNORM:
++      return DXGI_FORMAT_BC1_UNORM;
++    case Format::kBC2_UNORM:
++      return DXGI_FORMAT_BC2_UNORM;
++    case Format::kBC3_UNORM:
++      return DXGI_FORMAT_BC3_UNORM;
++    case Format::kBC4_UNORM:
++      return DXGI_FORMAT_BC4_UNORM;
++    case Format::kBC5_UNORM:
++      return DXGI_FORMAT_BC5_UNORM;
++    case Format::kR32_UINT:
++      return DXGI_FORMAT_R32_UINT;
++    case Format::kR16G16_FLOAT:
++      return DXGI_FORMAT_R16G16_FLOAT;
++    case Format::kR8G8B8A8_SNORM:
++      return DXGI_FORMAT_R8G8B8A8_SNORM;
++    case Format::kB8G8R8A8_UNORM:
++      return DXGI_FORMAT_B8G8R8A8_UNORM;
++    default:
++      return DXGI_FORMAT_UNKNOWN;
++  }
++}
++
++Format FromDxgi(DXGI_FORMAT format) {
++  switch (format) {
++    case DXGI_FORMAT_R8G8B8A8_UNORM:
++      return Format::kR8G8B8A8_UNORM;
++    case DXGI_FORMAT_R10G10B10A2_UNORM:
++      return Format::kR10G10B10A2_UNORM;
++    default:
++      return Format::kUnknown;
++  }
++}
++
++D3D12_RESOURCE_STATES ToStates(ResourceState state,
++                               D3D12_RESOURCE_STATES guest_output_state) {
++  switch (state) {
++    case ResourceState::kRenderTarget:
++      return D3D12_RESOURCE_STATE_RENDER_TARGET;
++    case ResourceState::kDepthWrite:
++      return D3D12_RESOURCE_STATE_DEPTH_WRITE;
++    case ResourceState::kPixelShaderResource:
++      return D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;  // vertex texture fetch too
++    case ResourceState::kCopySource:
++      return D3D12_RESOURCE_STATE_COPY_SOURCE;
++    case ResourceState::kCopyDest:
++      return D3D12_RESOURCE_STATE_COPY_DEST;
++    case ResourceState::kGenericRead:
++      return D3D12_RESOURCE_STATE_GENERIC_READ;
++    case ResourceState::kGuestOutput:
++      return guest_output_state;
++    case ResourceState::kUnorderedAccess:
++      return D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
++    case ResourceState::kCommon:
++    default:
++      return D3D12_RESOURCE_STATE_COMMON;
++  }
++}
++
++D3D12_FILTER ToFilter(nrhi::Filter filter) {
++  switch (filter) {
++    case nrhi::Filter::kAnisotropic:
++      return D3D12_FILTER_ANISOTROPIC;
++    case nrhi::Filter::kLinear:
++      return D3D12_FILTER_MIN_MAG_MIP_LINEAR;
++    default:
++      return D3D12_FILTER_MIN_MAG_MIP_POINT;
++  }
++}
++
++D3D12_TEXTURE_ADDRESS_MODE ToAddressMode(nrhi::AddressMode mode) {
++  switch (mode) {
++    case nrhi::AddressMode::kWrap:
++      return D3D12_TEXTURE_ADDRESS_MODE_WRAP;
++    case nrhi::AddressMode::kMirror:
++      return D3D12_TEXTURE_ADDRESS_MODE_MIRROR;
++    case nrhi::AddressMode::kBorderBlack:
++    case nrhi::AddressMode::kBorderWhite:
++      return D3D12_TEXTURE_ADDRESS_MODE_BORDER;
++    default:
++      return D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
++  }
++}
++
++UINT8 ToShaderComponentMapping(const nrhi::Swizzle swizzle) {
++  switch (swizzle) {
++    case nrhi::Swizzle::kX:
++      return D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0;
++    case nrhi::Swizzle::kY:
++      return D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_1;
++    case nrhi::Swizzle::kZ:
++      return D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_2;
++    case nrhi::Swizzle::kW:
++      return D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_3;
++    case nrhi::Swizzle::kZero:
++      return D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0;
++    case nrhi::Swizzle::kOne:
++    default:
++      return D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1;
++  }
++}
++
++D3D12_BLEND ToBlend(nrhi::BlendFactor factor) {
++  switch (factor) {
++    case nrhi::BlendFactor::kZero:
++      return D3D12_BLEND_ZERO;
++    case nrhi::BlendFactor::kSrcAlpha:
++      return D3D12_BLEND_SRC_ALPHA;
++    case nrhi::BlendFactor::kInvSrcAlpha:
++      return D3D12_BLEND_INV_SRC_ALPHA;
++    case nrhi::BlendFactor::kSrcColor:
++      return D3D12_BLEND_SRC_COLOR;
++    case nrhi::BlendFactor::kInvSrcColor:
++      return D3D12_BLEND_INV_SRC_COLOR;
++    case nrhi::BlendFactor::kDstColor:
++      return D3D12_BLEND_DEST_COLOR;
++    case nrhi::BlendFactor::kInvDstColor:
++      return D3D12_BLEND_INV_DEST_COLOR;
++    case nrhi::BlendFactor::kDstAlpha:
++      return D3D12_BLEND_DEST_ALPHA;
++    case nrhi::BlendFactor::kInvDstAlpha:
++      return D3D12_BLEND_INV_DEST_ALPHA;
++    case nrhi::BlendFactor::kSrcAlphaSaturate:
++      return D3D12_BLEND_SRC_ALPHA_SAT;
++    case nrhi::BlendFactor::kOne:
++    default:
++      return D3D12_BLEND_ONE;
++  }
++}
++
++D3D12_BLEND_OP ToBlendOp(nrhi::BlendOp op) {
++  switch (op) {
++    case nrhi::BlendOp::kMin:
++      return D3D12_BLEND_OP_MIN;
++    case nrhi::BlendOp::kSubtract:
++      return D3D12_BLEND_OP_SUBTRACT;
++    case nrhi::BlendOp::kRevSubtract:
++      return D3D12_BLEND_OP_REV_SUBTRACT;
++    case nrhi::BlendOp::kMax:
++      return D3D12_BLEND_OP_MAX;
++    case nrhi::BlendOp::kAdd:
++    default:
++      return D3D12_BLEND_OP_ADD;
++  }
++}
++
++D3D12_COMPARISON_FUNC ToCompare(nrhi::CompareFunc func) {
++  switch (func) {
++    case nrhi::CompareFunc::kLess:
++      return D3D12_COMPARISON_FUNC_LESS;
++    case nrhi::CompareFunc::kLessEqual:
++      return D3D12_COMPARISON_FUNC_LESS_EQUAL;
++    case nrhi::CompareFunc::kEqual:
++      return D3D12_COMPARISON_FUNC_EQUAL;
++    case nrhi::CompareFunc::kGreater:
++      return D3D12_COMPARISON_FUNC_GREATER;
++    case nrhi::CompareFunc::kGreaterEqual:
++      return D3D12_COMPARISON_FUNC_GREATER_EQUAL;
++    case nrhi::CompareFunc::kNever:
++      return D3D12_COMPARISON_FUNC_NEVER;
++    case nrhi::CompareFunc::kNotEqual:
++      return D3D12_COMPARISON_FUNC_NOT_EQUAL;
++    case nrhi::CompareFunc::kAlways:
++    default:
++      return D3D12_COMPARISON_FUNC_ALWAYS;
++  }
++}
++
++class NrDeviceD3D12;
++
++class NrBufferD3D12 : public nrhi::Buffer {
++ public:
++  uint64_t size() const override { return size_; }
++
++  ID3D12Resource* resource = nullptr;
++  D3D12_GPU_VIRTUAL_ADDRESS gpu_va = 0;
++  void* mapping = nullptr;
++  uint64_t size_ = 0;
++  HeapKind heap = HeapKind::kDefault;
++};
++
++// Where a texture lies in TextureMemory. count 0: it has memory of its own.
++struct TexturePlace {
++  uint32_t heap = 0;
++  uint32_t first = 0;  // in units of 64 KB
++  uint32_t count = 0;
++};
++
++class NrTextureD3D12 : public nrhi::Texture {
++ public:
++  uint32_t width() const override { return desc.width; }
++  uint32_t height() const override { return desc.height; }
++  Format format() const override { return desc.format; }
++
++  ID3D12Resource* resource = nullptr;
++  nrhi::TextureDesc desc;
++  DXGI_FORMAT dxgi_format = DXGI_FORMAT_UNKNOWN;
++  // RTV/DSV slots in the device's non-shader-visible heaps, ~0u when absent.
++  uint32_t rtv_slot = ~0u;
++  uint32_t dsv_slot = ~0u;
++  TexturePlace place;  // in shared memory, if it is
++  // Guest-output wrappers don't own their resource's lifetime semantics the
++  // same way (they hold a ref, but are never destroyed via DestroyDeferred).
++  bool is_guest_output = false;
++};
++
++class NrTextureViewD3D12 : public nrhi::TextureView {
++ public:
++  // Slot in the device's non-shader-visible staging CBV_SRV_UAV heap; the
++  // SRV descriptor is copied from here into shader-visible binding slots.
++  uint32_t staging_slot = ~0u;
++  NrTextureD3D12* texture = nullptr;
++  // Ids of the cached shader-visible bindings whose key holds this view
++  // (render thread only), so destroying the view retires exactly those
++  // bindings instead of sweeping the whole cache. Ids of bindings already
++  // retired through another of their views (or trimmed) go stale; they are
++  // skipped at the flush and compacted away as the list grows.
++  std::vector<uint64_t> binding_ids;
++  size_t binding_ids_compact_at = 16;
++};
++
++class NrBindingLayoutD3D12 : public nrhi::BindingLayout {
++ public:
++  ID3D12RootSignature* root_signature = nullptr;
++  // Parameter kinds/sizes, kept so SetBindingLayout can give every root
++  // parameter a safe default (see NrCmdD3D12::SetBindingLayout).
++  uint32_t param_count = 0;
++  nrhi::BindingParamKind kinds[nrhi::kMaxBindingParams] = {};
++  uint32_t counts[nrhi::kMaxBindingParams] = {};
++};
++
++class NrSamplerTableD3D12 : public nrhi::SamplerTable {
++ public:
++  D3D12_GPU_DESCRIPTOR_HANDLE handle = {};
++};
++
++class NrShaderD3D12 : public nrhi::Shader {
++ public:
++  ID3DBlob* blob = nullptr;
++};
++
++class NrPipelineD3D12 : public nrhi::Pipeline {
++ public:
++  ID3D12PipelineState* pso = nullptr;
++};
++
++// A range allocator over a fixed-size descriptor heap with submission-keyed
++// retirement. Freed ranges are coalesced and reused best-fit for any count:
++// binding tables are multi-slot, and a free list that only served single
++// slots let every evicted table leak its range until the bump pointer hit
++// capacity and every later table allocation failed for the session.
++struct SlotAllocator {
++  uint32_t capacity = 0;
++  uint32_t next = 0;
++  uint32_t free_slots = 0;
++  // Free ranges below `next`: first -> count, and (count, first) for
++  // best-fit lookup. Adjacent ranges are always merged.
++  std::map<uint32_t, uint32_t> free_by_first;
++  std::set<std::pair<uint32_t, uint32_t>> free_by_count;
++  // (first_slot, count, submission)
++  std::vector<std::pair<std::pair<uint32_t, uint32_t>, uint64_t>> retired;
++
++  uint32_t used() const { return next - free_slots; }
++  uint32_t largest_free() const {
++    const uint32_t tail = capacity - next;
++    return free_by_count.empty() ? tail : std::max(tail, free_by_count.rbegin()->first);
++  }
++
++  bool Alloc(uint32_t count, uint32_t* out) {
++    auto fit = free_by_count.lower_bound({count, 0});
++    if (fit != free_by_count.end()) {
++      const uint32_t size = fit->first;
++      const uint32_t first = fit->second;
++      free_by_count.erase(fit);
++      free_by_first.erase(first);
++      if (size > count) {
++        free_by_first.emplace(first + count, size - count);
++        free_by_count.emplace(size - count, first + count);
++      }
++      free_slots -= count;
++      *out = first;
++      return true;
++    }
++    if (next + count <= capacity) {
++      *out = next;
++      next += count;
++      return true;
++    }
++    return false;
++  }
++  void Free(uint32_t first, uint32_t count) {
++    if (count == 0) return;
++    free_slots += count;
++    auto after = free_by_first.lower_bound(first);
++    if (after != free_by_first.end() && first + count == after->first) {
++      count += after->second;
++      free_by_count.erase({after->second, after->first});
++      after = free_by_first.erase(after);
++    }
++    if (after != free_by_first.begin()) {
++      auto before = std::prev(after);
++      if (before->first + before->second == first) {
++        first = before->first;
++        count += before->second;
++        free_by_count.erase({before->second, before->first});
++        free_by_first.erase(before);
++      }
++    }
++    if (first + count == next) {
++      // Give a range touching the bump pointer back to the untouched tail.
++      next = first;
++      free_slots -= count;
++      return;
++    }
++    free_by_first.emplace(first, count);
++    free_by_count.emplace(count, first);
++  }
++  void Retire(uint32_t first, uint32_t count, uint64_t submission) {
++    retired.emplace_back(std::make_pair(first, count), submission);
++  }
++  void Drain(uint64_t completed) {
++    std::erase_if(retired, [&](const auto& entry) {
++      if (entry.second < completed) {
++        Free(entry.first.first, entry.first.second);
++        return true;
++      }
++      return false;
++    });
++  }
++};
++
++// Shared memory for textures that are only copied to and sampled. With memory of its own, a
++// texture takes 0.25 ms to create, and a new part of a level brings hundreds in one frame.
++// Heaps are kept once created. The caller synchronizes.
++class TextureMemory {
++ public:
++  // The resource to create in it goes to *resource. Returns a place with count 0 if it's too
++  // large to share, or if there's no memory.
++  TexturePlace Create(ID3D12Device* device, const D3D12_RESOURCE_DESC& desc,
++                      D3D12_RESOURCE_STATES state, D3D12_HEAP_FLAGS flags,
++                      ID3D12Resource** resource) {
++    const D3D12_RESOURCE_ALLOCATION_INFO info = device->GetResourceAllocationInfo(0, 1, &desc);
++    if (info.SizeInBytes > kHeapBytes / 4 || info.Alignment > kUnitBytes) return {};
++    TexturePlace place;
++    place.count = uint32_t((info.SizeInBytes + kUnitBytes - 1) / kUnitBytes);
++    while (place.heap < heaps_.size() &&
++           !heaps_[place.heap].units.Alloc(place.count, &place.first)) {
++      ++place.heap;
++    }
++    if (place.heap == heaps_.size()) {
++      D3D12_HEAP_DESC heap_desc{};
++      heap_desc.SizeInBytes = kHeapBytes;
++      heap_desc.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
++      heap_desc.Flags = flags | D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
++      Heap heap;
++      if (FAILED(device->CreateHeap(&heap_desc, IID_PPV_ARGS(&heap.memory)))) return {};
++      heap.units.capacity = uint32_t(kHeapBytes / kUnitBytes);
++      heap.units.Alloc(place.count, &place.first);
++      heaps_.push_back(std::move(heap));
++    }
++    if (FAILED(device->CreatePlacedResource(heaps_[place.heap].memory, place.first * kUnitBytes,
++                                            &desc, state, nullptr, IID_PPV_ARGS(resource)))) {
++      heaps_[place.heap].units.Free(place.first, place.count);
++      return {};
++    }
++    return place;
++  }
++  void Retire(const TexturePlace& place, uint64_t submission) {
++    if (place.count) heaps_[place.heap].units.Retire(place.first, place.count, submission);
++  }
++  void Drain(uint64_t completed) {
++    for (Heap& heap : heaps_) heap.units.Drain(completed);
++  }
++  // Once every texture in it is released.
++  void Release() {
++    for (Heap& heap : heaps_) heap.memory->Release();
++    heaps_.clear();
++  }
++
++ private:
++  static constexpr uint64_t kUnitBytes = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
++  static constexpr uint64_t kHeapBytes = 32 * 1024 * 1024;
++  struct Heap {
++    ID3D12Heap* memory = nullptr;
++    SlotAllocator units;
++  };
++  std::vector<Heap> heaps_;
++};
++
++class NrCmdD3D12 : public nrhi::Cmd {
++ public:
++  void SetBindingLayout(nrhi::BindingLayout* layout) override;
++  void SetPipeline(nrhi::Pipeline* pipeline) override;
++  void SetRootConstants(uint32_t param, uint32_t count, const void* values,
++                        uint32_t dest_offset_in_values) override;
++  void SetConstantBuffer(uint32_t param, nrhi::Buffer* buffer,
++                         uint64_t offset) override;
++  void SetBufferSrv(uint32_t param, nrhi::Buffer* buffer,
++                    uint64_t offset) override;
++  void SetTexture(uint32_t param, nrhi::TextureView* view) override;
++  void SetTexturePair(uint32_t param, nrhi::TextureView* first,
++                      nrhi::TextureView* second) override;
++  void SetTextures(uint32_t param, nrhi::TextureView* const* views,
++                   uint32_t count) override;
++  void SetSamplerTable(uint32_t param, nrhi::SamplerTable* table) override;
++  void SetRenderTargets(nrhi::Texture* color, nrhi::Texture* depth) override;
++  void SetRenderTargetLevel(nrhi::Texture* color, uint32_t mip) override;
++  void ClearRenderTarget(nrhi::Texture* color, const float color4[4]) override;
++  void ClearDepth(nrhi::Texture* depth, float value) override;
++  void ClearStencil(nrhi::Texture* depth, uint8_t value) override;
++  void SetStencilRef(uint8_t ref) override;
++  void SetShadingSize(uint32_t pixels) override;
++  void SetViewport(const nrhi::Viewport& viewport) override;
++  void SetScissor(const nrhi::Rect& rect) override;
++  void SetVertexBuffer(nrhi::Buffer* buffer, uint64_t offset,
++                       uint32_t size_bytes, uint32_t stride) override;
++  void SetIndexBuffer(nrhi::Buffer* buffer, uint64_t offset,
++                      uint32_t size_bytes) override;
++  void SetIndexBuffer32(nrhi::Buffer* buffer, uint64_t offset,
++                        uint32_t size_bytes) override;
++  void SetPrimitiveTopology(nrhi::PrimitiveTopology topology) override;
++  void Draw(uint32_t vertex_count, uint32_t start_vertex) override;
++  void DrawIndexed(uint32_t index_count, uint32_t start_index,
++                   int32_t base_vertex) override;
++  void CopyBufferToTexture(nrhi::Texture* dst, uint32_t mip,
++                           uint32_t array_slice, nrhi::Buffer* src,
++                           uint64_t src_offset, uint32_t row_pitch,
++                           uint32_t width, uint32_t height,
++                           uint32_t depth) override;
++  void CopyTextureToBuffer(nrhi::Buffer* dst, uint64_t dst_offset,
++                           uint32_t row_pitch, nrhi::Texture* src,
++                           uint32_t mip, uint32_t width,
++                           uint32_t height) override;
++  void Barrier(nrhi::Texture* texture, ResourceState before,
++               ResourceState after) override;
++  void FlushBarriers() override;
++  void ProfileRegion(const char* name) override;
++  void StartPicture() override;
++  void EndPicture() override;
++  void StartPixelCount() override;
++  void EndPixelCount() override;
++  void PrepareGuestGpuMemoryRead() override;
++  void RecordNative(std::function<void(void* command_list)> record) override;
++
++  // Called at frame begin and on root-signature changes: the fresh deferred
++  // command list / new root signature carries no bindings, so the latched
++  // tuples must not suppress the first re-bind.
++  void ResetFrameState() {
++    std::memset(last_table_views_, 0, sizeof(last_table_views_));
++    std::memset(last_table_counts_, 0, sizeof(last_table_counts_));
++    failed_table_params_ = 0;
++  }
++
++  NrDeviceD3D12* device = nullptr;
++
++ private:
++  void BindTextureTable(uint32_t param, NrTextureViewD3D12* const* views, uint32_t count);
++
++  // Last tuple bound per root param: consecutive draws mostly rebind the
++  // same views (shadow atlas, cube map, white fallback), skipping both the
++  // binding-cache lookup and the root-table re-record. A zero count is the
++  // empty/invalid state; real bindings always have count >= 1.
++  NrTextureViewD3D12* last_table_views_[nrhi::kMaxBindingParams]
++                                       [nrhi::kMaxTextureTableSize] = {};
++  uint32_t last_table_counts_[nrhi::kMaxBindingParams] = {};
++  // Root params whose latest table bind failed (heap exhausted). Draws are
++  // skipped while any is set: the param would otherwise hold the previous
++  // draw's table, or nothing at all right after a root-signature change,
++  // and sampling an unset table faults the GPU (device removal).
++  uint32_t failed_table_params_ = 0;
++  static_assert(nrhi::kMaxBindingParams <= 32);
++};
++
++// Times the parts of the native renderer's work: a timestamp at each mark, and the time
++// between two marks counts for the first one's name.
++class RegionProfiler {
++ public:
++  RegionProfiler(D3D12CommandProcessor* cp, bool enabled) : cp_(cp) {
++    if (!enabled) return;
++    const D3D12Provider& provider = cp_->GetD3D12Provider();
++    ID3D12Device* device = provider.GetDevice();
++    UINT64 frequency = 0;
++    D3D12_QUERY_HEAP_DESC heap_desc{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, kSlots, 0};
++    D3D12_RESOURCE_DESC buffer_desc{};
++    objects::FillBufferResourceDesc(buffer_desc, kSlots * sizeof(uint64_t),
++                                    D3D12_RESOURCE_FLAG_NONE);
++    void* mapping = nullptr;
++    if (FAILED(provider.GetDirectQueue()->GetTimestampFrequency(&frequency)) || !frequency ||
++        FAILED(device->CreateQueryHeap(&heap_desc, IID_PPV_ARGS(&heap_))) ||
++        FAILED(device->CreateCommittedResource(
++            &objects::kHeapPropertiesReadback, D3D12_HEAP_FLAG_NONE, &buffer_desc,
++            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback_))) ||
++        FAILED(readback_->Map(0, nullptr, &mapping))) {
++      REXGPU_WARN("nrhi-d3d12: no timestamps for the native renderer's parts");
++      return;
++    }
++    ticks_ = static_cast<const uint64_t*>(mapping);
++    microseconds_per_tick_ = 1.0e6 / double(frequency);
++  }
++
++  void Mark(const char* name) {
++    if (!ticks_) return;
++    Collect();
++    if (marks_.size() == kSlots) return;
++    auto& list = cp_->GetDeferredCommandList();
++    list.D3DEndQuery(heap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, next_slot_);
++    list.D3DResolveQueryData(heap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, next_slot_, 1,
++                             readback_.Get(), next_slot_ * sizeof(uint64_t));
++    marks_.push_back({name, next_slot_, cp_->GetCurrentSubmission()});
++    next_slot_ = (next_slot_ + 1) % kSlots;
++  }
++
++  std::vector<nrhi::ProfileSpan> Take() {
++    Collect();
++    return std::exchange(spans_, {});
++  }
++
++ private:
++  static constexpr UINT kSlots = 16384;
++
++  struct Region {
++    const char* name;
++    UINT slot;
++    uint64_t submission;
++  };
++
++  void Collect() {
++    const uint64_t completed = cp_->GetCompletedSubmission();
++    while (marks_.size() >= 2 && marks_[1].submission <= completed) {
++      const Region region = marks_.front();
++      marks_.pop_front();
++      const uint64_t start = ticks_[region.slot], end = ticks_[marks_.front().slot];
++      if (!region.name || end < start) continue;
++      auto span = std::find_if(spans_.begin(), spans_.end(), [&](const nrhi::ProfileSpan& s) {
++        return std::strcmp(s.name, region.name) == 0;
++      });
++      if (span == spans_.end()) span = spans_.insert(span, {region.name});
++      span->microseconds += double(end - start) * microseconds_per_tick_;
++      ++span->times;
++    }
++  }
++
++  D3D12CommandProcessor* cp_;
++  Microsoft::WRL::ComPtr<ID3D12QueryHeap> heap_;
++  Microsoft::WRL::ComPtr<ID3D12Resource> readback_;
++  const uint64_t* ticks_ = nullptr;  // null: not timing
++  double microseconds_per_tick_ = 0.0;
++  UINT next_slot_ = 0;
++  std::deque<Region> marks_;  // the GPU hasn't passed the second one yet
++  std::vector<nrhi::ProfileSpan> spans_;
++};
++
++// Counts pixels that pass the depth test, with occlusion queries. The results are read
++// once the GPU is done with them, so nothing waits.
++class PixelCounter {
++ public:
++  explicit PixelCounter(D3D12CommandProcessor* cp) : cp_(cp) {}
++
++  void Start() {
++    if (!Create()) return;
++    Collect();
++    counting_ = pending_.size() < kSlots;
++    if (!counting_) return;
++    cp_->GetDeferredCommandList().D3DBeginQuery(heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION,
++                                                next_slot_);
++  }
++
++  void End() {
++    if (!std::exchange(counting_, false)) return;
++    auto& list = cp_->GetDeferredCommandList();
++    list.D3DEndQuery(heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION, next_slot_);
++    list.D3DResolveQueryData(heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION, next_slot_, 1,
++                             readback_.Get(), next_slot_ * sizeof(uint64_t));
++    pending_.push_back({next_slot_, cp_->GetCurrentSubmission()});
++    next_slot_ = (next_slot_ + 1) % kSlots;
++  }
++
++  uint64_t Last() {
++    Collect();
++    return last_;
++  }
++
++ private:
++  static constexpr UINT kSlots = 64;
++
++  struct Count {
++    UINT slot;
++    uint64_t submission;
++  };
++
++  // On first use, as few games need it.
++  bool Create() {
++    if (created_) return counts_ != nullptr;
++    created_ = true;
++    ID3D12Device* device = cp_->GetD3D12Provider().GetDevice();
++    D3D12_QUERY_HEAP_DESC heap_desc{D3D12_QUERY_HEAP_TYPE_OCCLUSION, kSlots, 0};
++    D3D12_RESOURCE_DESC buffer_desc{};
++    objects::FillBufferResourceDesc(buffer_desc, kSlots * sizeof(uint64_t),
++                                    D3D12_RESOURCE_FLAG_NONE);
++    void* mapping = nullptr;
++    if (FAILED(device->CreateQueryHeap(&heap_desc, IID_PPV_ARGS(&heap_))) ||
++        FAILED(device->CreateCommittedResource(
++            &objects::kHeapPropertiesReadback, D3D12_HEAP_FLAG_NONE, &buffer_desc,
++            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback_))) ||
++        FAILED(readback_->Map(0, nullptr, &mapping))) {
++      REXGPU_WARN("nrhi-d3d12: pixels can't be counted");
++      return false;
++    }
++    counts_ = static_cast<const uint64_t*>(mapping);
++    return true;
++  }
++
++  void Collect() {
++    const uint64_t completed = cp_->GetCompletedSubmission();
++    while (!pending_.empty() && pending_.front().submission <= completed) {
++      last_ = counts_[pending_.front().slot];
++      pending_.pop_front();
++    }
++  }
++
++  D3D12CommandProcessor* cp_;
++  Microsoft::WRL::ComPtr<ID3D12QueryHeap> heap_;
++  Microsoft::WRL::ComPtr<ID3D12Resource> readback_;
++  const uint64_t* counts_ = nullptr;
++  bool created_ = false;
++  bool counting_ = false;
++  UINT next_slot_ = 0;
++  std::deque<Count> pending_;  // the GPU hasn't finished these yet
++  uint64_t last_ = 0;
++};
++
++class NrDeviceD3D12 : public nrhi::Device {
++ public:
++  explicit NrDeviceD3D12(D3D12CommandProcessor* cp)
++      : cp_(cp), profiler_(cp, rex::platform::IsGPUTimingRequested()), pictures_(cp, true), pixel_counter_(cp) {
++    const D3D12Provider& provider = cp_->GetD3D12Provider();
++    device_ = provider.GetDevice();
++    cmd_.device = this;
++
++    D3D12_DESCRIPTOR_HEAP_DESC heap_desc{};
++    heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
++    heap_desc.NumDescriptors = kStagingViews;
++    device_->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&staging_heap_));
++    heap_desc.NumDescriptors = kShaderVisibleViews;
++    heap_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
++    device_->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&srv_heap_));
++    heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
++    heap_desc.NumDescriptors = kSamplerSlots;
++    device_->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&sampler_heap_));
++    heap_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
++    heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
++    heap_desc.NumDescriptors = kRtvSlots;
++    device_->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&rtv_heap_));
++    heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
++    heap_desc.NumDescriptors = kDsvSlots;
++    device_->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&dsv_heap_));
++
++    view_size_ =
++        device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++    rtv_size_ = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
++    dsv_size_ = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
++    sampler_size_ = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
++    staging_slots_.capacity = kStagingViews;
++    srv_slots_.capacity = kShaderVisibleViews;
++    rtv_slots_.capacity = kRtvSlots;
++    dsv_slots_.capacity = kDsvSlots;
++    InitBindingDefaults();
++    // Resolve the device's adapter for the periodic VRAM telemetry
++    // (process-local usage vs the OS-granted budget, the same numbers the
++    // OS shows per process). Optional: the log line is skipped when any
++    // step fails.
++    IDXGIFactory4* factory4 = nullptr;
++    IDXGIFactory2* factory = provider.GetDXGIFactory();
++    if (factory != nullptr &&
++        SUCCEEDED(factory->QueryInterface(IID_PPV_ARGS(&factory4)))) {
++      factory4->EnumAdapterByLuid(device_->GetAdapterLuid(),
++                                  IID_PPV_ARGS(&adapter3_));
++      factory4->Release();
++    }
++    release_thread_ = std::thread([this] { ReleaseThreadMain(); });
++  }
++
++  ~NrDeviceD3D12() override {
++    // Callers guarantee GPU idle; release everything. The release thread
++    // drains its queue before exiting, so every retirement is released
++    // before the heaps below go away.
++    for (const auto& callback : at_shutdown_) callback();
++    if (adapter3_ != nullptr) {
++      adapter3_->Release();
++    }
++    FlushDissolvedViews();
++    {
++      std::lock_guard<std::mutex> lock(mutex_);
++      DrainRetired(~0ull);
++    }
++    {
++      std::lock_guard<std::mutex> lock(release_mutex_);
++      release_exit_ = true;
++    }
++    release_cv_.notify_one();
++    if (release_thread_.joinable()) {
++      release_thread_.join();
++    }
++    for (auto& entry : guest_outputs_) {
++      entry.second->resource->Release();
++      delete entry.second;
++    }
++    texture_memory_.Release();
++    if (default_buffer_) default_buffer_->Release();
++    if (staging_heap_) staging_heap_->Release();
++    if (srv_heap_) srv_heap_->Release();
++    if (sampler_heap_) sampler_heap_->Release();
++    if (rtv_heap_) rtv_heap_->Release();
++    if (dsv_heap_) dsv_heap_->Release();
++  }
++
++  Backend backend() const override { return Backend::kD3D12; }
++
++  RegionProfiler& profiler() { return profiler_; }
++  RegionProfiler& pictures() { return pictures_; }
++  PixelCounter& pixel_counter() { return pixel_counter_; }
++  uint64_t LastPixelCount() override { return pixel_counter_.Last(); }
++  std::vector<nrhi::ProfileSpan> TakeProfile() override { return profiler_.Take(); }
++  nrhi::ProfileSpan TakePictureTimes() override {
++    const std::vector<nrhi::ProfileSpan> spans = pictures_.Take();
++    return spans.empty() ? nrhi::ProfileSpan{} : spans.front();
++  }
++
++  void AtShutdown(std::function<void()> callback) override {
++    at_shutdown_.push_back(std::move(callback));
++  }
++
++  // Safe defaults for root parameters a pass leaves unbound. Setting a root
++  // signature resets every root argument to undefined; NVIDIA in practice
++  // keeps reading the previous binding, AMD reads address 0 -- a pass whose
++  // shader touched an unbound root CBV (e.g. shadow-caster passes leaving b1
++  // unbound) page-faulted at GPU VA 0x1000 and hung the device on AMD GPUs.
++  // Likewise a table entry passed as nullptr used to keep whatever descriptor
++  // the shader-visible slot last held; it now gets a null SRV, which reads 0.
++  void InitBindingDefaults() {
++    {
++      std::lock_guard<std::mutex> lock(mutex_);
++      if (!staging_slots_.Alloc(1, &null_srv_staging_slot_) ||
++          !srv_slots_.Alloc(nrhi::kMaxTextureTableSize, &null_table_slot_)) {
++        null_srv_staging_slot_ = ~0u;
++        null_table_slot_ = ~0u;
++      }
++    }
++    if (null_srv_staging_slot_ != ~0u) {
++      D3D12_SHADER_RESOURCE_VIEW_DESC null_desc{};
++      null_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
++      null_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
++      null_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
++      null_desc.Texture2D.MipLevels = 1;
++      device_->CreateShaderResourceView(nullptr, &null_desc,
++                                        StagingHandle(null_srv_staging_slot_));
++      for (uint32_t i = 0; i < nrhi::kMaxTextureTableSize; ++i) {
++        device_->CopyDescriptorsSimple(1, SrvCpuHandle(null_table_slot_ + i),
++                                       StagingHandle(null_srv_staging_slot_),
++                                       D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++      }
++    }
++    // 64 KB = the largest constant buffer a shader can address; zero-filled
++    // (committed without CREATE_NOT_ZEROED), read-only for its lifetime.
++    D3D12_RESOURCE_DESC rd{};
++    objects::FillBufferResourceDesc(rd, kDefaultBufferSize, D3D12_RESOURCE_FLAG_NONE);
++    if (SUCCEEDED(device_->CreateCommittedResource(
++            &objects::kHeapPropertiesUpload, D3D12_HEAP_FLAG_NONE, &rd,
++            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&default_buffer_)))) {
++      void* mapping = nullptr;
++      const D3D12_RANGE no_read{};
++      if (SUCCEEDED(default_buffer_->Map(0, &no_read, &mapping))) {
++        std::memset(mapping, 0, kDefaultBufferSize);
++        default_buffer_->Unmap(0, nullptr);
++      }
++      default_buffer_va_ = default_buffer_->GetGPUVirtualAddress();
++    } else {
++      REXGPU_ERROR("nrhi-d3d12: default binding buffer creation failed");
++    }
++  }
++  D3D12_GPU_VIRTUAL_ADDRESS default_buffer_va() const { return default_buffer_va_; }
++  bool has_null_table() const { return null_table_slot_ != ~0u; }
++  D3D12_GPU_DESCRIPTOR_HANDLE null_table() const { return SrvGpuHandle(null_table_slot_); }
++
++  void* NativeDevice() override { return device_; }
++  void* NativeResource(nrhi::TextureView* view) override {
++    return static_cast<NrTextureViewD3D12*>(view)->texture->resource;
++  }
++
++  nrhi::Buffer* GuestGpuMemory() override {
++    D3D12SharedMemory* shared_memory = cp_->GetSharedMemory();
++    if (!shared_memory || !shared_memory->GetBuffer()) return nullptr;
++    // Non-owning view of the shared memory buffer (never destroyed through
++    // the RHI).
++    guest_gpu_memory_.resource = shared_memory->GetBuffer();
++    guest_gpu_memory_.gpu_va = shared_memory->GetGPUAddress();
++    guest_gpu_memory_.size_ = shared_memory->GetBuffer()->GetDesc().Width;
++    return &guest_gpu_memory_;
++  }
++
++  nrhi::Buffer* CreateBuffer(const nrhi::BufferDesc& desc) override {
++    D3D12_RESOURCE_DESC rd{};
++    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
++    rd.Width = desc.size;
++    rd.Height = 1;
++    rd.DepthOrArraySize = 1;
++    rd.MipLevels = 1;
++    rd.SampleDesc.Count = 1;
++    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
++    const D3D12_HEAP_PROPERTIES* heap = &objects::kHeapPropertiesDefault;
++    D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
++    if (desc.heap == HeapKind::kUpload) {
++      heap = &objects::kHeapPropertiesUpload;
++      state = D3D12_RESOURCE_STATE_GENERIC_READ;
++    } else if (desc.heap == HeapKind::kReadback) {
++      heap = &objects::kHeapPropertiesReadback;
++      state = D3D12_RESOURCE_STATE_COPY_DEST;
++    }
++    ID3D12Resource* resource = nullptr;
++    if (FAILED(device_->CreateCommittedResource(
++            heap, cp_->GetD3D12Provider().GetHeapFlagCreateNotZeroed(), &rd, state, nullptr,
++            IID_PPV_ARGS(&resource)))) {
++      REXGPU_ERROR("nrhi-d3d12: buffer creation failed ({} bytes)", desc.size);
++      return nullptr;
++    }
++    auto* buffer = new NrBufferD3D12();
++    buffer->resource = resource;
++    buffer->gpu_va = resource->GetGPUVirtualAddress();
++    buffer->size_ = desc.size;
++    buffer->heap = desc.heap;
++    return buffer;
++  }
++
++  nrhi::Texture* CreateTexture(const nrhi::TextureDesc& desc) override {
++    D3D12_RESOURCE_DESC rd{};
++    rd.Dimension = desc.kind == TextureKind::k3D ? D3D12_RESOURCE_DIMENSION_TEXTURE3D
++                                                 : D3D12_RESOURCE_DIMENSION_TEXTURE2D;
++    rd.Width = desc.width;
++    rd.Height = desc.height;
++    rd.DepthOrArraySize =
++        UINT16(desc.kind == TextureKind::kCube ? 6 : desc.kind == TextureKind::k3D ? desc.depth : 1);
++    rd.MipLevels = UINT16(desc.mip_levels);
++    rd.Format = ToDxgi(desc.format);
++    rd.SampleDesc.Count = desc.sample_count;
++    rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
++    D3D12_CLEAR_VALUE clear{};
++    const D3D12_CLEAR_VALUE* clear_ptr = nullptr;
++    if (desc.usage & nrhi::kTextureUsageRenderTarget) {
++      rd.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
++      clear.Format = rd.Format;
++      std::memcpy(clear.Color, desc.clear_color, sizeof(clear.Color));
++      clear_ptr = &clear;
++    }
++    if (desc.usage & nrhi::kTextureUsageDepthStencil) {
++      // The depth resource is created typeless and viewed as D32_FLOAT /
++      // R32_FLOAT; a typed depth SRV read the clear value on some drivers
++      // (the photo-editor DoF smear); preserve the proven arrangement.
++      rd.Flags |= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
++      if (desc.format == Format::kD32_FLOAT) {
++        rd.Format = DXGI_FORMAT_R32_TYPELESS;
++      } else if (desc.format == Format::kD32_FLOAT_S8) {
++        rd.Format = DXGI_FORMAT_R32G8X24_TYPELESS;
++      }
++      clear.Format = ToDxgi(desc.format);
++      clear.DepthStencil.Depth = desc.clear_depth;
++      clear_ptr = &clear;
++    }
++    if (desc.usage & nrhi::kTextureUsageUnorderedAccess) {
++      rd.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
++    }
++    // Render targets and depth buffers must NOT use CREATE_NOT_ZEROED: such a
++    // resource must be initialized with Clear/Discard/Copy before other use
++    // (D3D12 debug layer #1422), and some passes draw/load into fresh targets
++    // before clearing. On AMD GPUs uninitialized DCC/HTILE compression metadata
++    // causes DEVICE_HUNG seconds into gameplay.
++    const bool attachment =
++        (desc.usage & (nrhi::kTextureUsageRenderTarget | nrhi::kTextureUsageDepthStencil)) != 0;
++    ID3D12Resource* resource = nullptr;
++    TexturePlace place;
++    if (desc.usage == nrhi::kTextureUsageNone && desc.initial_state == ResourceState::kCopyDest) {
++      std::lock_guard<std::mutex> lock(mutex_);
++      place = texture_memory_.Create(device_, rd, D3D12_RESOURCE_STATE_COPY_DEST,
++                                     cp_->GetD3D12Provider().GetHeapFlagCreateNotZeroed(),
++                                     &resource);
++    }
++    if (!place.count &&
++        FAILED(device_->CreateCommittedResource(
++            &objects::kHeapPropertiesDefault,
++            attachment ? D3D12_HEAP_FLAG_NONE
++                       : cp_->GetD3D12Provider().GetHeapFlagCreateNotZeroed(),
++            &rd, ToStates(desc.initial_state, guest_output_state_), clear_ptr,
++            IID_PPV_ARGS(&resource)))) {
++      REXGPU_ERROR("nrhi-d3d12: texture creation failed ({}x{} fmt {})", desc.width,
++                   desc.height, uint32_t(desc.format));
++      return nullptr;
++    }
++    auto* texture = new NrTextureD3D12();
++    texture->resource = resource;
++    texture->place = place;
++    texture->desc = desc;
++    texture->dxgi_format = ToDxgi(desc.format);
++    if (desc.usage & nrhi::kTextureUsageRenderTarget) {
++      std::lock_guard<std::mutex> lock(mutex_);
++      if (!rtv_slots_.Alloc(desc.mip_levels, &texture->rtv_slot)) {
++        // Out of render target views: fail rather than return a texture that
++        // can't be bound as a target.
++        REXGPU_ERROR("nrhi-d3d12: out of render target views ({})", kRtvSlots);
++        resource->Release();
++        delete texture;
++        return nullptr;
++      }
++      device_->CreateRenderTargetView(resource, nullptr, RtvHandle(texture->rtv_slot));
++      for (uint32_t mip = 1; mip < desc.mip_levels; ++mip) {
++        D3D12_RENDER_TARGET_VIEW_DESC rtv = {};
++        rtv.Format = texture->dxgi_format;
++        rtv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
++        rtv.Texture2D.MipSlice = mip;
++        device_->CreateRenderTargetView(resource, &rtv, RtvHandle(texture->rtv_slot + mip));
++      }
++    }
++    if (desc.usage & nrhi::kTextureUsageDepthStencil) {
++      std::lock_guard<std::mutex> lock(mutex_);
++      if (!dsv_slots_.Alloc(1, &texture->dsv_slot)) {
++        // As for render target views.
++        REXGPU_ERROR("nrhi-d3d12: out of depth stencil views ({})", kDsvSlots);
++        if (texture->rtv_slot != ~0u) rtv_slots_.Free(texture->rtv_slot, desc.mip_levels);
++        resource->Release();
++        delete texture;
++        return nullptr;
++      }
++      D3D12_DEPTH_STENCIL_VIEW_DESC dsv{};
++      dsv.Format = ToDxgi(desc.format);
++      dsv.ViewDimension = desc.sample_count > 1 ? D3D12_DSV_DIMENSION_TEXTURE2DMS
++                                                : D3D12_DSV_DIMENSION_TEXTURE2D;
++      device_->CreateDepthStencilView(resource, &dsv, DsvHandle(texture->dsv_slot));
++    }
++    return texture;
++  }
++
++  void* Map(nrhi::Buffer* buffer) override {
++    auto* b = static_cast<NrBufferD3D12*>(buffer);
++    if (b->mapping == nullptr) {
++      const D3D12_RANGE no_read{};
++      // Readback buffers are read through mapped memory; upload buffers are
++      // write-only (pass an empty read range).
++      b->resource->Map(0, b->heap == HeapKind::kReadback ? nullptr : &no_read, &b->mapping);
++    }
++    return b->mapping;
++  }
++
++  void Unmap(nrhi::Buffer* buffer) override {
++    auto* b = static_cast<NrBufferD3D12*>(buffer);
++    if (b->mapping != nullptr) {
++      b->resource->Unmap(0, nullptr);
++      b->mapping = nullptr;
++    }
++  }
++
++  void InvalidateForRead(nrhi::Buffer*, uint64_t, uint64_t) override {}
++
++  void DestroyDeferred(nrhi::Buffer* buffer) override {
++    if (buffer == nullptr) return;
++    auto* b = static_cast<NrBufferD3D12*>(buffer);
++    std::lock_guard<std::mutex> lock(mutex_);
++    retired_.emplace_back(RetiredObject{b->resource, nullptr, cp_->GetCurrentSubmission()});
++    delete b;
++  }
++
++  void DestroyDeferred(nrhi::Texture* texture) override {
++    if (texture == nullptr) return;
++    auto* t = static_cast<NrTextureD3D12*>(texture);
++    std::lock_guard<std::mutex> lock(mutex_);
++    const uint64_t submission = cp_->GetCurrentSubmission();
++    if (t->rtv_slot != ~0u) rtv_slots_.Retire(t->rtv_slot, t->desc.mip_levels, submission);
++    if (t->dsv_slot != ~0u) dsv_slots_.Retire(t->dsv_slot, 1, submission);
++    texture_memory_.Retire(t->place, submission);
++    retired_.emplace_back(RetiredObject{t->resource, nullptr, submission});
++    delete t;
++  }
++
++  void DestroyDeferred(nrhi::TextureView* view) override {
++    if (view == nullptr) return;
++    // Destruction is batched: the view object stays allocated (so its
++    // address cannot be reused while stale binding-cache keys still hold it)
++    // and FlushDissolvedViews retires the batch once per frame.
++    dissolved_views_.push_back(static_cast<NrTextureViewD3D12*>(view));
++  }
++
++  // Render thread, once per frame (and at device destruction): retire every
++  // shader-visible binding referencing a view destroyed since the last
++  // flush, then retire the views themselves. Each view indexes its own
++  // bindings, so the cost follows what was destroyed, not the cache size.
++  void FlushDissolvedViews() {
++    if (dissolved_views_.empty()) return;
++    std::lock_guard<std::mutex> lock(mutex_);
++    const uint64_t submission = cp_->GetCurrentSubmission();
++    for (NrTextureViewD3D12* v : dissolved_views_) {
++      for (uint64_t id : v->binding_ids) {
++        const auto it = bindings_by_id_.find(id);
++        if (it == bindings_by_id_.end()) continue;  // retired through another view or trimmed
++        srv_slots_.Retire(it->second->second.first_slot, it->second->second.count, submission);
++        bindings_.erase(it->second);
++        bindings_by_id_.erase(it);
++      }
++      staging_slots_.Retire(v->staging_slot, 1, submission);
++      delete v;
++    }
++    dissolved_views_.clear();
++  }
++
++  void DestroyDeferred(nrhi::Pipeline* pipeline) override {
++    if (pipeline == nullptr) return;
++    auto* p = static_cast<NrPipelineD3D12*>(pipeline);
++    std::lock_guard<std::mutex> lock(mutex_);
++    retired_.emplace_back(RetiredObject{nullptr, p->pso, cp_->GetCurrentSubmission()});
++    delete p;
++  }
++
++  void DestroyDeferred(nrhi::Shader* shader) override {
++    if (shader == nullptr) return;
++    auto* s = static_cast<NrShaderD3D12*>(shader);
++    if (s->blob) s->blob->Release();
++    delete s;
++  }
++
++  nrhi::TextureView* CreateTextureView(nrhi::Texture* texture,
++                                       const nrhi::TextureViewDesc& desc) override {
++    auto* t = static_cast<NrTextureD3D12*>(texture);
++    uint32_t slot;
++    {
++      std::lock_guard<std::mutex> lock(mutex_);
++      if (!staging_slots_.Alloc(1, &slot)) {
++        REXGPU_ERROR("nrhi-d3d12: staging view heap exhausted");
++        return nullptr;
++      }
++    }
++    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
++    srv.Format = desc.format != Format::kUnknown ? ToDxgi(desc.format)
++                 : t->desc.format == Format::kD32_FLOAT    ? DXGI_FORMAT_R32_FLOAT
++                 : t->desc.format == Format::kD32_FLOAT_S8 ? DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
++                                                           : t->dxgi_format;
++    srv.Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(
++        ToShaderComponentMapping(desc.swizzle[0]), ToShaderComponentMapping(desc.swizzle[1]),
++        ToShaderComponentMapping(desc.swizzle[2]), ToShaderComponentMapping(desc.swizzle[3]));
++    const uint32_t mips = desc.mip_levels == ~0u
++                              ? (t->desc.mip_levels - desc.base_mip)
++                              : desc.mip_levels;
++    switch (desc.dimension) {
++      case nrhi::ViewDimension::k2DMS:
++        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
++        break;
++      case nrhi::ViewDimension::kCube:
++        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
++        srv.TextureCube.MostDetailedMip = desc.base_mip;
++        srv.TextureCube.MipLevels = mips;
++        break;
++      case nrhi::ViewDimension::k3D:
++        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
++        srv.Texture3D.MostDetailedMip = desc.base_mip;
++        srv.Texture3D.MipLevels = mips;
++        break;
++      case nrhi::ViewDimension::k2D:
++      default:
++        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
++        srv.Texture2D.MostDetailedMip = desc.base_mip;
++        srv.Texture2D.MipLevels = mips;
++        break;
++    }
++    device_->CreateShaderResourceView(t->resource, &srv, StagingHandle(slot));
++    auto* view = new NrTextureViewD3D12();
++    view->staging_slot = slot;
++    view->texture = t;
++    return view;
++  }
++
++  nrhi::BindingLayout* CreateBindingLayout(const nrhi::BindingLayoutDesc& desc) override {
++    D3D12_ROOT_PARAMETER params[nrhi::kMaxBindingParams] = {};
++    D3D12_DESCRIPTOR_RANGE ranges[nrhi::kMaxBindingParams] = {};
++    for (uint32_t i = 0; i < desc.param_count; ++i) {
++      const nrhi::BindingParamDesc& p = desc.params[i];
++      D3D12_SHADER_VISIBILITY visibility =
++          p.visibility == nrhi::Visibility::kVertex  ? D3D12_SHADER_VISIBILITY_VERTEX
++          : p.visibility == nrhi::Visibility::kPixel ? D3D12_SHADER_VISIBILITY_PIXEL
++                                                     : D3D12_SHADER_VISIBILITY_ALL;
++      params[i].ShaderVisibility = visibility;
++      switch (p.kind) {
++        case nrhi::BindingParamKind::kConstants:
++          params[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
++          params[i].Constants.ShaderRegister = p.shader_register;
++          params[i].Constants.RegisterSpace = p.register_space;
++          params[i].Constants.Num32BitValues = p.count;
++          break;
++        case nrhi::BindingParamKind::kConstantBuffer:
++          params[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
++          params[i].Descriptor.ShaderRegister = p.shader_register;
++          params[i].Descriptor.RegisterSpace = p.register_space;
++          break;
++        case nrhi::BindingParamKind::kBufferSrv:
++          params[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
++          params[i].Descriptor.ShaderRegister = p.shader_register;
++          params[i].Descriptor.RegisterSpace = p.register_space;
++          break;
++        case nrhi::BindingParamKind::kTextureTable:
++          ranges[i].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
++          ranges[i].NumDescriptors = p.count;
++          ranges[i].BaseShaderRegister = p.shader_register;
++          ranges[i].RegisterSpace = p.register_space;
++          params[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
++          params[i].DescriptorTable.NumDescriptorRanges = 1;
++          params[i].DescriptorTable.pDescriptorRanges = &ranges[i];
++          break;
++        case nrhi::BindingParamKind::kSamplerTable:
++          ranges[i].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
++          ranges[i].NumDescriptors = p.count;
++          ranges[i].BaseShaderRegister = p.shader_register;
++          ranges[i].RegisterSpace = p.register_space;
++          params[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
++          params[i].DescriptorTable.NumDescriptorRanges = 1;
++          params[i].DescriptorTable.pDescriptorRanges = &ranges[i];
++          break;
++      }
++    }
++    D3D12_STATIC_SAMPLER_DESC samplers[nrhi::kMaxStaticSamplers] = {};
++    for (uint32_t i = 0; i < desc.static_sampler_count; ++i) {
++      const nrhi::StaticSamplerDesc& s = desc.static_samplers[i];
++      samplers[i].Filter = ToFilter(s.filter);
++      samplers[i].MaxAnisotropy = s.max_anisotropy;
++      samplers[i].BorderColor = s.address == nrhi::AddressMode::kBorderWhite
++                                    ? D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE
++                                    : D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK;
++      samplers[i].AddressU = samplers[i].AddressV = samplers[i].AddressW =
++          ToAddressMode(s.address);
++      samplers[i].MaxLOD = D3D12_FLOAT32_MAX;
++      samplers[i].ShaderRegister = s.shader_register;
++      samplers[i].RegisterSpace = s.register_space;
++      samplers[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;  // vertex texture fetch too
++    }
++    D3D12_ROOT_SIGNATURE_DESC rs{};
++    rs.NumParameters = desc.param_count;
++    rs.pParameters = params;
++    rs.NumStaticSamplers = desc.static_sampler_count;
++    rs.pStaticSamplers = samplers;
++    rs.Flags = desc.allow_input_layout ? D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
++                                       : D3D12_ROOT_SIGNATURE_FLAG_NONE;
++    ID3D12RootSignature* root_signature =
++        objects::CreateRootSignature(cp_->GetD3D12Provider(), rs);
++    if (root_signature == nullptr) {
++      REXGPU_ERROR("nrhi-d3d12: root signature creation failed");
++      return nullptr;
++    }
++    auto* layout = new NrBindingLayoutD3D12();
++    layout->root_signature = root_signature;
++    layout->param_count = std::min<uint32_t>(desc.param_count, nrhi::kMaxBindingParams);
++    for (uint32_t i = 0; i < layout->param_count; ++i) {
++      layout->kinds[i] = desc.params[i].kind;
++      layout->counts[i] = desc.params[i].count;
++    }
++    return layout;
++  }
++
++  nrhi::SamplerTable* CreateSamplerTable(const nrhi::StaticSamplerDesc* samplers,
++                                         uint32_t count) override {
++    if (!sampler_heap_ || count > kSamplerSlots - samplers_used_) {
++      REXGPU_ERROR("nrhi-d3d12: no room for {} samplers", count);
++      return nullptr;
++    }
++    auto* table = new NrSamplerTableD3D12();
++    table->handle = sampler_heap_->GetGPUDescriptorHandleForHeapStart();
++    table->handle.ptr += uint64_t(samplers_used_) * sampler_size_;
++    D3D12_CPU_DESCRIPTOR_HANDLE slot = sampler_heap_->GetCPUDescriptorHandleForHeapStart();
++    slot.ptr += size_t(samplers_used_) * sampler_size_;
++    for (uint32_t i = 0; i < count; ++i, slot.ptr += sampler_size_) {
++      const nrhi::StaticSamplerDesc& s = samplers[i];
++      D3D12_SAMPLER_DESC desc{};
++      desc.Filter = ToFilter(s.filter);
++      desc.MaxAnisotropy = s.max_anisotropy;
++      desc.AddressU = desc.AddressV = desc.AddressW = ToAddressMode(s.address);
++      if (s.address == nrhi::AddressMode::kBorderWhite) std::ranges::fill(desc.BorderColor, 1.0f);
++      desc.MaxLOD = D3D12_FLOAT32_MAX;
++      device_->CreateSampler(&desc, slot);
++    }
++    samplers_used_ += count;
++    return table;
++  }
++
++  nrhi::Shader* CreateShader(const nrhi::ShaderDesc& desc) override {
++    if (desc.bytecode != nullptr) {
++      // Precompiled (e.g. DXIL from DXC): use it as-is.
++      ID3DBlob* blob = nullptr;
++      if (FAILED(D3DCreateBlob(desc.bytecode_size, &blob))) return nullptr;
++      std::memcpy(blob->GetBufferPointer(), desc.bytecode, desc.bytecode_size);
++      auto* shader = new NrShaderD3D12();
++      shader->blob = blob;
++      return shader;
++    }
++    D3D_SHADER_MACRO macros[9] = {};
++    uint32_t macro_count = 0;
++    if (desc.macros != nullptr) {
++      while (desc.macros[macro_count].name != nullptr && macro_count < 8) {
++        macros[macro_count].Name = desc.macros[macro_count].name;
++        macros[macro_count].Definition = desc.macros[macro_count].value;
++        ++macro_count;
++      }
++    }
++    const char* target = desc.stage == nrhi::ShaderStage::kVertex     ? "vs_5_0"
++                         : desc.stage == nrhi::ShaderStage::kGeometry ? "gs_5_0"
++                                                                      : "ps_5_0";
++    const std::filesystem::path cache_path = ShaderCachePath(desc, target);
++    ID3DBlob* blob = cache_path.empty() ? nullptr : TryLoadCachedBlob(cache_path);
++    if (blob == nullptr) {
++      ID3DBlob* errors = nullptr;
++      const auto compile_start = std::chrono::steady_clock::now();
++      HRESULT hr = D3DCompile(desc.hlsl_source, std::strlen(desc.hlsl_source),
++                              desc.name != nullptr ? desc.name : "nrhi_shader",
++                              macro_count != 0 ? macros : nullptr, nullptr, desc.entry_point,
++                              target, 0, 0, &blob, &errors);
++      if (FAILED(hr)) {
++        REXGPU_ERROR("nrhi-d3d12: shader compile failed ({} {}): {}",
++                     desc.name != nullptr ? desc.name : "?", desc.entry_point,
++                     errors != nullptr ? static_cast<const char*>(errors->GetBufferPointer())
++                                       : "no error blob");
++        if (errors) errors->Release();
++        return nullptr;
++      }
++      if (errors) errors->Release();
++      const auto compile_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
++                                  std::chrono::steady_clock::now() - compile_start)
++                                  .count();
++      if (!cache_path.empty()) {
++        StoreCachedBlob(cache_path, blob);
++      }
++      REXGPU_INFO("nrhi-d3d12: compiled {} {} in {} ms{}",
++                  desc.name != nullptr ? desc.name : "?", desc.entry_point, compile_ms,
++                  cache_path.empty() ? "" : " (cached to disk)");
++    }
++    auto* shader = new NrShaderD3D12();
++    shader->blob = blob;
++    return shader;
++  }
++
++  nrhi::Pipeline* CreateGraphicsPipeline(const nrhi::GraphicsPipelineDesc& desc) override {
++    auto* layout = static_cast<NrBindingLayoutD3D12*>(desc.layout);
++    auto* vs = static_cast<NrShaderD3D12*>(desc.vs);
++    auto* ps = static_cast<NrShaderD3D12*>(desc.ps);
++    if (layout == nullptr || vs == nullptr) return nullptr;
++    D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
++    pd.pRootSignature = layout->root_signature;
++    pd.VS = {vs->blob->GetBufferPointer(), vs->blob->GetBufferSize()};
++    if (ps) pd.PS = {ps->blob->GetBufferPointer(), ps->blob->GetBufferSize()};
++    if (auto* gs = static_cast<NrShaderD3D12*>(desc.gs)) {
++      pd.GS = {gs->blob->GetBufferPointer(), gs->blob->GetBufferSize()};
++    }
++    pd.BlendState.RenderTarget[0].BlendEnable = desc.blend.enable;
++    pd.BlendState.RenderTarget[0].SrcBlend = ToBlend(desc.blend.src);
++    pd.BlendState.RenderTarget[0].DestBlend = ToBlend(desc.blend.dst);
++    pd.BlendState.RenderTarget[0].BlendOp = ToBlendOp(desc.blend.op);
++    pd.BlendState.RenderTarget[0].SrcBlendAlpha = ToBlend(desc.blend.src_alpha);
++    pd.BlendState.RenderTarget[0].DestBlendAlpha = ToBlend(desc.blend.dst_alpha);
++    pd.BlendState.RenderTarget[0].BlendOpAlpha = ToBlendOp(desc.blend.op_alpha);
++    pd.BlendState.RenderTarget[0].RenderTargetWriteMask = desc.blend.write_mask;
++    pd.SampleMask = UINT_MAX;
++    pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
++    pd.RasterizerState.CullMode = desc.cull == nrhi::CullMode::kFront ? D3D12_CULL_MODE_FRONT
++                                  : desc.cull == nrhi::CullMode::kBack ? D3D12_CULL_MODE_BACK
++                                                                       : D3D12_CULL_MODE_NONE;
++    pd.RasterizerState.FrontCounterClockwise = desc.front_counter_clockwise;
++    pd.RasterizerState.DepthClipEnable = desc.depth_clip;
++    pd.RasterizerState.DepthBias = desc.depth_bias;
++    pd.RasterizerState.SlopeScaledDepthBias = desc.depth_bias_slope_scaled;
++    pd.DepthStencilState.DepthEnable = desc.depth.test_enable;
++    pd.DepthStencilState.DepthWriteMask = desc.depth.write_enable
++                                              ? D3D12_DEPTH_WRITE_MASK_ALL
++                                              : D3D12_DEPTH_WRITE_MASK_ZERO;
++    pd.DepthStencilState.DepthFunc = ToCompare(desc.depth.func);
++    pd.DepthStencilState.StencilEnable = desc.depth.stencil_enable;
++    pd.DepthStencilState.StencilReadMask = desc.depth.stencil_read_mask;
++    pd.DepthStencilState.StencilWriteMask = desc.depth.stencil_write_mask;
++    auto stencil_face = [](const nrhi::StencilFaceDesc& face) {
++      D3D12_DEPTH_STENCILOP_DESC op;
++      op.StencilFunc = ToCompare(face.func);
++      op.StencilFailOp = D3D12_STENCIL_OP(uint32_t(face.fail) + 1);
++      op.StencilDepthFailOp = D3D12_STENCIL_OP(uint32_t(face.depth_fail) + 1);
++      op.StencilPassOp = D3D12_STENCIL_OP(uint32_t(face.pass) + 1);
++      return op;
++    };
++    pd.DepthStencilState.FrontFace = stencil_face(desc.depth.front);
++    pd.DepthStencilState.BackFace = stencil_face(desc.depth.back);
++    D3D12_INPUT_ELEMENT_DESC elements[16] = {};
++    if (desc.input_elements != nullptr && desc.input_element_count != 0 &&
++        desc.input_element_count <= 16) {
++      for (uint32_t i = 0; i < desc.input_element_count; ++i) {
++        const nrhi::InputElementDesc& e = desc.input_elements[i];
++        elements[i].SemanticName = e.semantic_name;
++        elements[i].SemanticIndex = e.semantic_index;
++        elements[i].Format = ToDxgi(e.format);
++        elements[i].AlignedByteOffset = e.byte_offset;
++        elements[i].InputSlotClass = D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA;
++      }
++      pd.InputLayout.pInputElementDescs = elements;
++      pd.InputLayout.NumElements = desc.input_element_count;
++    }
++    pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
++    if (desc.rtv_format != Format::kUnknown) {
++      pd.NumRenderTargets = 1;
++      pd.RTVFormats[0] = ToDxgi(desc.rtv_format);
++    }
++    if (desc.dsv_format != Format::kUnknown) {
++      pd.DSVFormat = ToDxgi(desc.dsv_format);
++    }
++    pd.SampleDesc.Count = desc.sample_count;
++    ID3D12PipelineState* pso = nullptr;
++    if (FAILED(device_->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)))) {
++      REXGPU_ERROR("nrhi-d3d12: graphics pipeline creation failed");
++      return nullptr;
++    }
++    auto* pipeline = new NrPipelineD3D12();
++    pipeline->pso = pso;
++    return pipeline;
++  }
++
++  uint32_t GetSupportedSampleCount(Format format, uint32_t desired) override {
++    DXGI_FORMAT dxgi = ToDxgi(format);
++    uint32_t count = desired;
++    while (count > 1) {
++      D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS levels{};
++      levels.Format = dxgi;
++      levels.SampleCount = count;
++      if (SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS,
++                                                 &levels, sizeof(levels))) &&
++          levels.NumQualityLevels > 0) {
++        break;
++      }
++      count >>= 1;
++    }
++    return std::max(count, 1u);
++  }
++
++  uint64_t CurrentSubmission() const override { return cp_->GetCurrentSubmission(); }
++  uint64_t CompletedSubmission() const override { return cp_->GetCompletedSubmission(); }
++
++  // --- frame handling (called from the command processor) ---
++
++  nrhi::Cmd* BeginFrame(ID3D12Resource* guest_output_resource, DXGI_FORMAT guest_output_format,
++                        D3D12_RESOURCE_STATES guest_output_internal_state, uint32_t width,
++                        uint32_t height, nrhi::Texture** guest_output_out) {
++    guest_output_state_ = guest_output_internal_state;
++    cmd_.ResetFrameState();
++    const auto maint_t0 = std::chrono::steady_clock::now();
++    const size_t dissolved_count = dissolved_views_.size();
++    FlushDissolvedViews();
++    const auto drain_t0 = std::chrono::steady_clock::now();
++    size_t released = 0;
++    size_t backlog = 0;
++    ++frame_index_;
++    {
++      std::lock_guard<std::mutex> lock(mutex_);
++      released = DrainRetired(cp_->GetCompletedSubmission());
++      backlog = retired_.size();
++      // Binding tables otherwise live as long as all their views, so tuples
++      // of long-lived views accumulate. Under pressure, evict the ones idle
++      // for a couple of seconds (at most once a second).
++      if (srv_slots_.used() > srv_slots_.capacity / 4 * 3 &&
++          frame_index_ - last_binding_trim_frame_ >= kBindingTrimIntervalFrames) {
++        last_binding_trim_frame_ = frame_index_;
++        const size_t trimmed = frame_index_ > kBindingIdleFrames
++                                   ? TrimBindingsLocked(frame_index_ - kBindingIdleFrames)
++                                   : 0;
++        REXGPU_INFO("nrhi-d3d12: view heap {}/{} used, trimmed {} idle bindings ({} left)",
++                    srv_slots_.used(), srv_slots_.capacity, trimmed, bindings_.size());
++      }
++    }
++    // Periodic VRAM budget line (mirrors the Vulkan backend's): local =
++    // dedicated VRAM this process holds, the number that ratchets when a
++    // cache retains superseded content across map changes. Rarely, as asking takes 3 ms.
++    if (adapter3_ != nullptr && (frame_index_ % 18000) == 0) {
++      DXGI_QUERY_VIDEO_MEMORY_INFO local{};
++      DXGI_QUERY_VIDEO_MEMORY_INFO nonlocal{};
++      if (SUCCEEDED(adapter3_->QueryVideoMemoryInfo(
++              0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) &&
++          SUCCEEDED(adapter3_->QueryVideoMemoryInfo(
++              0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &nonlocal))) {
++        REXGPU_INFO(
++            "nrhi-d3d12 mem: local use={}MB budget={}MB | nonlocal use={}MB "
++            "budget={}MB | retired={} | views={}/{} bindings={}",
++            local.CurrentUsage >> 20, local.Budget >> 20,
++            nonlocal.CurrentUsage >> 20, nonlocal.Budget >> 20, backlog,
++            srv_slots_.used(), srv_slots_.capacity, bindings_.size());
++      }
++    }
++    // Frame-maintenance attribution (this work runs outside the app's
++    // RenderScene timers, so a sustained cost here is otherwise invisible).
++    // Throttled 8 per 5 s.
++    const auto maint_end = std::chrono::steady_clock::now();
++    const int64_t maint_us =
++        std::chrono::duration_cast<std::chrono::microseconds>(maint_end - maint_t0).count();
++    if (maint_us >= 2000) {
++      static std::chrono::steady_clock::time_point s_window_start{};
++      static uint32_t s_window_count = 0;
++      if (maint_end - s_window_start > std::chrono::seconds(5)) {
++        s_window_start = maint_end;
++        s_window_count = 0;
++      }
++      if (++s_window_count <= 8) {
++        const int64_t drain_us =
++            std::chrono::duration_cast<std::chrono::microseconds>(maint_end - drain_t0).count();
++        REXGPU_INFO(
++            "nrhi-d3d12: SLOW frame maintenance {}us: dissolve={}us/{} drain={}us/{} backlog={}",
++            maint_us, maint_us - drain_us, dissolved_count, drain_us, released, backlog);
++      }
++    }
++    NrTextureD3D12*& wrapper = guest_outputs_[guest_output_resource];
++    if (wrapper != nullptr &&
++        (wrapper->desc.width != width || wrapper->desc.height != height)) {
++      // Same resource pointer, different geometry: a recreated image reusing
++      // the address. Retire the stale wrapper's views and slots.
++      DestroyGuestOutputWrapper(wrapper);
++      wrapper = nullptr;
++    }
++    if (wrapper == nullptr) {
++      wrapper = new NrTextureD3D12();
++      guest_output_resource->AddRef();
++      wrapper->resource = guest_output_resource;
++      wrapper->desc.width = width;
++      wrapper->desc.height = height;
++      wrapper->desc.format = FromDxgi(guest_output_format);
++      wrapper->desc.usage = nrhi::kTextureUsageRenderTarget;
++      wrapper->dxgi_format = guest_output_format;
++      wrapper->is_guest_output = true;
++      std::lock_guard<std::mutex> lock(mutex_);
++      if (rtv_slots_.Alloc(1, &wrapper->rtv_slot)) {
++        device_->CreateRenderTargetView(guest_output_resource, nullptr,
++                                        RtvHandle(wrapper->rtv_slot));
++      }
++      // The presenter keeps a small guest-output mailbox; evict wrappers of
++      // resources it has replaced.
++      if (guest_outputs_.size() > 6) {
++        for (auto it = guest_outputs_.begin(); it != guest_outputs_.end();) {
++          if (it->second != wrapper && it->first != guest_output_resource) {
++            DestroyGuestOutputWrapperLocked(it->second);
++            it = guest_outputs_.erase(it);
++          } else {
++            ++it;
++          }
++        }
++      }
++    }
++    *guest_output_out = wrapper;
++    return &cmd_;
++  }
++
++  nrhi::Cmd* BeginPass() {
++    cmd_.ResetFrameState();
++    return &cmd_;
++  }
++
++  // --- internals shared with NrCmdD3D12 ---
++
++  D3D12_CPU_DESCRIPTOR_HANDLE StagingHandle(uint32_t slot) const {
++    D3D12_CPU_DESCRIPTOR_HANDLE handle =
++        staging_heap_->GetCPUDescriptorHandleForHeapStart();
++    handle.ptr += size_t(slot) * view_size_;
++    return handle;
++  }
++  D3D12_CPU_DESCRIPTOR_HANDLE SrvCpuHandle(uint32_t slot) const {
++    D3D12_CPU_DESCRIPTOR_HANDLE handle = srv_heap_->GetCPUDescriptorHandleForHeapStart();
++    handle.ptr += size_t(slot) * view_size_;
++    return handle;
++  }
++  D3D12_GPU_DESCRIPTOR_HANDLE SrvGpuHandle(uint32_t slot) const {
++    D3D12_GPU_DESCRIPTOR_HANDLE handle = srv_heap_->GetGPUDescriptorHandleForHeapStart();
++    handle.ptr += size_t(slot) * view_size_;
++    return handle;
++  }
++  D3D12_CPU_DESCRIPTOR_HANDLE RtvHandle(uint32_t slot) const {
++    D3D12_CPU_DESCRIPTOR_HANDLE handle = rtv_heap_->GetCPUDescriptorHandleForHeapStart();
++    handle.ptr += size_t(slot) * rtv_size_;
++    return handle;
++  }
++  D3D12_CPU_DESCRIPTOR_HANDLE DsvHandle(uint32_t slot) const {
++    D3D12_CPU_DESCRIPTOR_HANDLE handle = dsv_heap_->GetCPUDescriptorHandleForHeapStart();
++    handle.ptr += size_t(slot) * dsv_size_;
++    return handle;
++  }
++
++  // Shader-visible binding for an ordered view tuple: consecutive slots
++  // holding copies of the staging descriptors, cached and retired when a
++  // participating view is destroyed. Render thread only.
++  bool GetBinding(NrTextureViewD3D12* const* views, uint32_t count,
++                  D3D12_GPU_DESCRIPTOR_HANDLE* gpu_out) {
++    if (count == 0 || count > nrhi::kMaxTextureTableSize || views[0] == nullptr) {
++      return false;
++    }
++    BindingKey key{};
++    for (uint32_t i = 0; i < count; ++i) {
++      key.views[i] = views[i];
++    }
++    key.count = count;
++    auto it = bindings_.find(key);
++    if (it == bindings_.end()) {
++      uint32_t first_slot;
++      {
++        std::lock_guard<std::mutex> lock(mutex_);
++        if (!srv_slots_.Alloc(count, &first_slot)) {
++          // Retire everything this frame has not bound; the slots come back
++          // once the GPU passes the current submission. This request still
++          // fails (the caller skips the draw rather than leave a stale or
++          // unset table bound).
++          const size_t trimmed = TrimBindingsLocked(frame_index_);
++          ++binding_failures_;
++          const auto now = std::chrono::steady_clock::now();
++          if (now - last_binding_failure_log_ >= std::chrono::seconds(1)) {
++            last_binding_failure_log_ = now;
++            REXGPU_ERROR(
++                "nrhi-d3d12: shader-visible view heap exhausted ({} failures; "
++                "used={}/{} largest_free={} bindings={} trimmed={})",
++                binding_failures_, srv_slots_.used(), srv_slots_.capacity,
++                srv_slots_.largest_free(), bindings_.size(), trimmed);
++          }
++          return false;
++        }
++      }
++      for (uint32_t i = 0; i < count; ++i) {
++        const uint32_t source =
++            views[i] != nullptr ? views[i]->staging_slot : null_srv_staging_slot_;
++        if (source == ~0u) continue;
++        device_->CopyDescriptorsSimple(1, SrvCpuHandle(first_slot + i), StagingHandle(source),
++                                       D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++      }
++      const uint64_t id = next_binding_id_++;
++      it = bindings_.emplace(key, Binding{first_slot, count, frame_index_, id}).first;
++      bindings_by_id_.emplace(id, it);
++      for (uint32_t i = 0; i < count; ++i) {
++        NrTextureViewD3D12* v = views[i];
++        bool repeat = v == nullptr;
++        for (uint32_t j = 0; j < i && !repeat; ++j) {
++          repeat = views[j] == v;
++        }
++        if (repeat) continue;
++        v->binding_ids.push_back(id);
++        if (v->binding_ids.size() >= v->binding_ids_compact_at) {
++          // Long-lived views pick up ids of bindings retired through other
++          // views or trimmed; drop those so the list tracks the live bindings.
++          std::erase_if(v->binding_ids,
++                        [&](uint64_t binding_id) { return !bindings_by_id_.contains(binding_id); });
++          v->binding_ids_compact_at = std::max<size_t>(16, v->binding_ids.size() * 2);
++        }
++      }
++    } else {
++      it->second.last_used_frame = frame_index_;
++    }
++    *gpu_out = SrvGpuHandle(it->second.first_slot);
++    return true;
++  }
++
++  D3D12CommandProcessor* cp() { return cp_; }
++  ID3D12DescriptorHeap* srv_heap() { return srv_heap_; }
++  ID3D12DescriptorHeap* sampler_heap() { return sampler_heap_; }
++  D3D12_RESOURCE_STATES guest_output_state() const { return guest_output_state_; }
++
++ private:
++  static constexpr uint32_t kStagingViews = 16384;
++  // A draw whose textures don't fit is left out, so there has to be plenty of room: a scene
++  // with 1500 draws takes 30,000 (Direct3D allows a million, 32 bytes each).
++  static constexpr uint32_t kShaderVisibleViews = 262144;
++  // Render target views live in a small CPU-only heap; the native 3D pass's
++  // resolved-texture bridge keeps one render target per GPU-rendered texture.
++  static constexpr uint32_t kRtvSlots = 4096;
++  static constexpr uint32_t kDsvSlots = 64;
++  static constexpr uint64_t kBindingIdleFrames = 120;
++  static constexpr uint64_t kBindingTrimIntervalFrames = 60;
++
++  struct RetiredObject {
++    ID3D12Resource* resource;
++    ID3D12PipelineState* pso;
++    uint64_t submission;
++  };
++  struct BindingKey {
++    NrTextureViewD3D12* views[nrhi::kMaxTextureTableSize];
++    uint32_t count;
++    bool operator<(const BindingKey& other) const {
++      if (count != other.count) return count < other.count;
++      for (uint32_t i = 0; i < count; ++i) {
++        if (views[i] != other.views[i]) return views[i] < other.views[i];
++      }
++      return false;
++    }
++  };
++  struct Binding {
++    uint32_t first_slot;
++    uint32_t count;
++    uint64_t last_used_frame;
++    uint64_t id;
++  };
++
++  // Retires every cached binding last bound before `before_frame`. Safe for
++  // any binding not bound in the frame being recorded: per-param tuple
++  // latches reset at frame begin, and the slots are only reused after the
++  // current submission completes. Callers hold mutex_.
++  size_t TrimBindingsLocked(uint64_t before_frame) {
++    const uint64_t submission = cp_->GetCurrentSubmission();
++    return std::erase_if(bindings_, [&](auto& entry) {
++      if (entry.second.last_used_frame < before_frame) {
++        srv_slots_.Retire(entry.second.first_slot, entry.second.count, submission);
++        bindings_by_id_.erase(entry.second.id);
++        return true;
++      }
++      return false;
++    });
++  }
++
++  // Hands GPU-completed retirements to the release thread. Committed
++  // resource Release calls are kernel-priced (~150 us each measured); a
++  // sustained eviction feed released on the render thread was a whole-frame
++  // stall, so the render thread only moves pointers. Callers hold mutex_.
++  size_t DrainRetired(uint64_t completed) {
++    size_t moved = 0;
++    {
++      std::lock_guard<std::mutex> release_lock(release_mutex_);
++      std::erase_if(retired_, [&](const RetiredObject& r) {
++        if (r.submission < completed) {
++          ++moved;
++          release_queue_.push_back(r);
++          return true;
++        }
++        return false;
++      });
++    }
++    if (moved != 0) {
++      release_cv_.notify_one();
++    }
++    texture_memory_.Drain(completed);
++    staging_slots_.Drain(completed);
++    srv_slots_.Drain(completed);
++    rtv_slots_.Drain(completed);
++    dsv_slots_.Drain(completed);
++    return moved;
++  }
++
++  void ReleaseThreadMain() {
++    std::vector<RetiredObject> batch;
++    for (;;) {
++      {
++        std::unique_lock<std::mutex> lock(release_mutex_);
++        release_cv_.wait(lock, [&] { return release_exit_ || !release_queue_.empty(); });
++        if (release_queue_.empty() && release_exit_) {
++          return;
++        }
++        batch.swap(release_queue_);
++      }
++      for (const RetiredObject& r : batch) {
++        if (r.resource) r.resource->Release();
++        if (r.pso) r.pso->Release();
++      }
++      batch.clear();
++    }
++  }
++
++  void DestroyGuestOutputWrapperLocked(NrTextureD3D12* wrapper) {
++    const uint64_t submission = cp_->GetCurrentSubmission();
++    if (wrapper->rtv_slot != ~0u) rtv_slots_.Retire(wrapper->rtv_slot, 1, submission);
++    retired_.emplace_back(RetiredObject{wrapper->resource, nullptr, submission});
++    delete wrapper;
++  }
++  void DestroyGuestOutputWrapper(NrTextureD3D12* wrapper) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    DestroyGuestOutputWrapperLocked(wrapper);
++  }
++
++  D3D12CommandProcessor* cp_;
++  NrBufferD3D12 guest_gpu_memory_;  // see GuestGpuMemory
++  ID3D12Device* device_ = nullptr;
++  // Adapter interface for the periodic VRAM telemetry; null when the query
++  // chain is unavailable (the log line is simply skipped).
++  IDXGIAdapter3* adapter3_ = nullptr;
++  uint64_t frame_index_ = 0;
++  NrCmdD3D12 cmd_;
++
++  ID3D12DescriptorHeap* staging_heap_ = nullptr;
++  ID3D12DescriptorHeap* srv_heap_ = nullptr;
++  static constexpr uint32_t kSamplerSlots = 256;
++  ID3D12DescriptorHeap* sampler_heap_ = nullptr;  // shader visible
++  uint32_t samplers_used_ = 0;
++  uint32_t sampler_size_ = 0;
++  ID3D12DescriptorHeap* rtv_heap_ = nullptr;
++  ID3D12DescriptorHeap* dsv_heap_ = nullptr;
++  uint32_t view_size_ = 0;
++  uint32_t rtv_size_ = 0;
++  uint32_t dsv_size_ = 0;
++
++  // mutex_ guards the slot allocators and retired_ (creation and deferred
++  // destruction are thread-safe); bindings_ is render-thread-only.
++  // release_mutex_ guards release_queue_/release_exit_ and nests inside
++  // mutex_ (the release thread never takes mutex_).
++  std::mutex mutex_;
++  std::vector<std::function<void()>> at_shutdown_;
++  RegionProfiler profiler_;
++  RegionProfiler pictures_;
++  PixelCounter pixel_counter_;
++  std::thread release_thread_;
++  std::mutex release_mutex_;
++  std::condition_variable release_cv_;
++  std::vector<RetiredObject> release_queue_;
++  bool release_exit_ = false;
++  static constexpr uint64_t kDefaultBufferSize = 65536;
++  ID3D12Resource* default_buffer_ = nullptr;
++  D3D12_GPU_VIRTUAL_ADDRESS default_buffer_va_ = 0;
++  uint32_t null_srv_staging_slot_ = ~0u;
++  uint32_t null_table_slot_ = ~0u;
++  SlotAllocator staging_slots_;
++  SlotAllocator srv_slots_;
++  SlotAllocator rtv_slots_;
++  SlotAllocator dsv_slots_;
++  TextureMemory texture_memory_;
++  std::vector<RetiredObject> retired_;
++  std::map<BindingKey, Binding> bindings_;
++  // Live bindings by id (NrTextureViewD3D12::binding_ids).
++  std::unordered_map<uint64_t, std::map<BindingKey, Binding>::iterator> bindings_by_id_;
++  uint64_t next_binding_id_ = 1;
++  uint64_t binding_failures_ = 0;
++  std::chrono::steady_clock::time_point last_binding_failure_log_{};
++  uint64_t last_binding_trim_frame_ = 0;
++  // Views destroyed since the last FlushDissolvedViews (render thread only).
++  // The objects stay allocated until the flush so stale binding-cache keys
++  // can never collide with a newly created view at the same address.
++  std::vector<NrTextureViewD3D12*> dissolved_views_;
++  std::map<ID3D12Resource*, NrTextureD3D12*> guest_outputs_;
++  D3D12_RESOURCE_STATES guest_output_state_ = D3D12_RESOURCE_STATE_COMMON;
++};
++
++void NrCmdD3D12::SetBindingLayout(nrhi::BindingLayout* layout) {
++  auto* l = static_cast<NrBindingLayoutD3D12*>(layout);
++  DeferredCommandList& list = device->cp()->GetDeferredCommandList();
++  list.SetDescriptorHeaps(device->srv_heap(), device->sampler_heap());
++  list.D3DSetGraphicsRootSignature(l->root_signature);
++  // Root-signature semantics: all bindings reset to undefined, which AMD reads
++  // as address 0 (see NrDeviceD3D12::InitBindingDefaults). Give every root
++  // parameter a safe default; the pass overrides what it actually uses.
++  ResetFrameState();
++  static const uint32_t kZeros[64] = {};
++  const D3D12_GPU_VIRTUAL_ADDRESS zero_va = device->default_buffer_va();
++  for (uint32_t i = 0; i < l->param_count; ++i) {
++    switch (l->kinds[i]) {
++      case nrhi::BindingParamKind::kConstants:
++        list.D3DSetGraphicsRoot32BitConstants(i, std::min<uint32_t>(l->counts[i], 64), kZeros, 0);
++        break;
++      case nrhi::BindingParamKind::kConstantBuffer:
++        if (zero_va != 0) list.D3DSetGraphicsRootConstantBufferView(i, zero_va);
++        break;
++      case nrhi::BindingParamKind::kBufferSrv:
++        if (zero_va != 0) list.D3DSetGraphicsRootShaderResourceView(i, zero_va);
++        break;
++      case nrhi::BindingParamKind::kTextureTable:
++        if (device->has_null_table() && l->counts[i] <= nrhi::kMaxTextureTableSize) {
++          list.D3DSetGraphicsRootDescriptorTable(i, device->null_table());
++        }
++        break;
++      case nrhi::BindingParamKind::kSamplerTable:
++        break;  // the pass binds it
++    }
++  }
++}
++
++void NrCmdD3D12::SetPipeline(nrhi::Pipeline* pipeline) {
++  device->cp()->GetDeferredCommandList().D3DSetPipelineState(
++      static_cast<NrPipelineD3D12*>(pipeline)->pso);
++}
++
++void NrCmdD3D12::SetRootConstants(uint32_t param, uint32_t count, const void* values,
++                                  uint32_t dest_offset_in_values) {
++  device->cp()->GetDeferredCommandList().D3DSetGraphicsRoot32BitConstants(
++      param, count, values, dest_offset_in_values);
++}
++
++void NrCmdD3D12::SetConstantBuffer(uint32_t param, nrhi::Buffer* buffer, uint64_t offset) {
++  device->cp()->GetDeferredCommandList().D3DSetGraphicsRootConstantBufferView(
++      param, static_cast<NrBufferD3D12*>(buffer)->gpu_va + offset);
++}
++
++void NrCmdD3D12::PrepareGuestGpuMemoryRead() {
++  if (D3D12SharedMemory* shared_memory = device->cp()->GetSharedMemory()) {
++    shared_memory->UseForReading();
++  }
++}
++
++void NrCmdD3D12::SetBufferSrv(uint32_t param, nrhi::Buffer* buffer, uint64_t offset) {
++  device->cp()->GetDeferredCommandList().D3DSetGraphicsRootShaderResourceView(
++      param, static_cast<NrBufferD3D12*>(buffer)->gpu_va + offset);
++}
++
++void NrCmdD3D12::BindTextureTable(uint32_t param, NrTextureViewD3D12* const* views,
++                                  uint32_t count) {
++  if (param >= nrhi::kMaxBindingParams) return;
++  if (count == last_table_counts_[param] &&
++      std::memcmp(last_table_views_[param], views, count * sizeof(views[0])) == 0) {
++    return;  // identical tuple already bound on this root param
++  }
++  D3D12_GPU_DESCRIPTOR_HANDLE handle;
++  if (device->GetBinding(views, count, &handle)) {
++    device->cp()->GetDeferredCommandList().D3DSetGraphicsRootDescriptorTable(param, handle);
++    std::memcpy(last_table_views_[param], views, count * sizeof(views[0]));
++    last_table_counts_[param] = count;
++    failed_table_params_ &= ~(1u << param);
++  } else {
++    // Unlatch so the next bind of any tuple on this param retries.
++    last_table_counts_[param] = 0;
++    failed_table_params_ |= 1u << param;
++  }
++}
++
++void NrCmdD3D12::SetTexture(uint32_t param, nrhi::TextureView* view) {
++  NrTextureViewD3D12* views[1] = {static_cast<NrTextureViewD3D12*>(view)};
++  BindTextureTable(param, views, 1);
++}
++
++void NrCmdD3D12::SetTexturePair(uint32_t param, nrhi::TextureView* first,
++                                nrhi::TextureView* second) {
++  NrTextureViewD3D12* views[2] = {static_cast<NrTextureViewD3D12*>(first),
++                                  static_cast<NrTextureViewD3D12*>(second)};
++  BindTextureTable(param, views, 2);
++}
++
++void NrCmdD3D12::SetTextures(uint32_t param, nrhi::TextureView* const* views, uint32_t count) {
++  NrTextureViewD3D12* typed[nrhi::kMaxTextureTableSize] = {};
++  if (count > nrhi::kMaxTextureTableSize) return;
++  for (uint32_t i = 0; i < count; ++i) {
++    typed[i] = static_cast<NrTextureViewD3D12*>(views[i]);
++  }
++  BindTextureTable(param, typed, count);
++}
++
++void NrCmdD3D12::SetSamplerTable(uint32_t param, nrhi::SamplerTable* table) {
++  device->cp()->GetDeferredCommandList().D3DSetGraphicsRootDescriptorTable(
++      param, static_cast<NrSamplerTableD3D12*>(table)->handle);
++}
++
++void NrCmdD3D12::SetRenderTargets(nrhi::Texture* color, nrhi::Texture* depth) {
++  D3D12_CPU_DESCRIPTOR_HANDLE rtv;
++  D3D12_CPU_DESCRIPTOR_HANDLE dsv;
++  const D3D12_CPU_DESCRIPTOR_HANDLE* rtv_ptr = nullptr;
++  const D3D12_CPU_DESCRIPTOR_HANDLE* dsv_ptr = nullptr;
++  UINT num_rtvs = 0;
++  if (color != nullptr) {
++    rtv = device->RtvHandle(static_cast<NrTextureD3D12*>(color)->rtv_slot);
++    rtv_ptr = &rtv;
++    num_rtvs = 1;
++  }
++  if (depth != nullptr) {
++    dsv = device->DsvHandle(static_cast<NrTextureD3D12*>(depth)->dsv_slot);
++    dsv_ptr = &dsv;
++  }
++  device->cp()->GetDeferredCommandList().D3DOMSetRenderTargets(num_rtvs, rtv_ptr, FALSE,
++                                                               dsv_ptr);
++}
++
++void NrCmdD3D12::SetRenderTargetLevel(nrhi::Texture* color, uint32_t mip) {
++  const D3D12_CPU_DESCRIPTOR_HANDLE rtv =
++      device->RtvHandle(static_cast<NrTextureD3D12*>(color)->rtv_slot + mip);
++  device->cp()->GetDeferredCommandList().D3DOMSetRenderTargets(1, &rtv, FALSE, nullptr);
++}
++
++void NrCmdD3D12::ClearRenderTarget(nrhi::Texture* color, const float color4[4]) {
++  device->cp()->GetDeferredCommandList().D3DClearRenderTargetView(
++      device->RtvHandle(static_cast<NrTextureD3D12*>(color)->rtv_slot), color4, 0, nullptr);
++}
++
++void NrCmdD3D12::ClearDepth(nrhi::Texture* depth, float value) {
++  device->cp()->GetDeferredCommandList().D3DClearDepthStencilView(
++      device->DsvHandle(static_cast<NrTextureD3D12*>(depth)->dsv_slot),
++      D3D12_CLEAR_FLAG_DEPTH, value, 0, 0, nullptr);
++}
++
++void NrCmdD3D12::ClearStencil(nrhi::Texture* depth, uint8_t value) {
++  device->cp()->GetDeferredCommandList().D3DClearDepthStencilView(
++      device->DsvHandle(static_cast<NrTextureD3D12*>(depth)->dsv_slot),
++      D3D12_CLEAR_FLAG_STENCIL, 0.0f, value, 0, nullptr);
++}
++
++void NrCmdD3D12::SetStencilRef(uint8_t ref) {
++  device->cp()->GetDeferredCommandList().D3DOMSetStencilRef(ref);
++}
++
++void NrCmdD3D12::SetShadingSize(uint32_t pixels) {
++  const uint32_t most = device->cp()->GetD3D12Provider().GetCoarsestShading();
++  if (most == 1) return;
++  pixels = std::min(pixels, most);
++  device->cp()->GetDeferredCommandList().D3DRSSetShadingRate(
++      pixels >= 4   ? D3D12_SHADING_RATE_4X4
++      : pixels >= 2 ? D3D12_SHADING_RATE_2X2
++                    : D3D12_SHADING_RATE_1X1);
++}
++
++void NrCmdD3D12::SetViewport(const nrhi::Viewport& viewport) {
++  D3D12_VIEWPORT vp;
++  vp.TopLeftX = viewport.x;
++  vp.TopLeftY = viewport.y;
++  vp.Width = viewport.width;
++  vp.Height = viewport.height;
++  vp.MinDepth = viewport.min_depth;
++  vp.MaxDepth = viewport.max_depth;
++  device->cp()->GetDeferredCommandList().D3DRSSetViewport(vp);
++}
++
++void NrCmdD3D12::SetScissor(const nrhi::Rect& rect) {
++  D3D12_RECT r;
++  r.left = rect.left;
++  r.top = rect.top;
++  r.right = rect.right;
++  r.bottom = rect.bottom;
++  device->cp()->GetDeferredCommandList().D3DRSSetScissorRect(r);
++}
++
++void NrCmdD3D12::SetVertexBuffer(nrhi::Buffer* buffer, uint64_t offset, uint32_t size_bytes,
++                                 uint32_t stride) {
++  D3D12_VERTEX_BUFFER_VIEW view;
++  view.BufferLocation = static_cast<NrBufferD3D12*>(buffer)->gpu_va + offset;
++  view.SizeInBytes = size_bytes;
++  view.StrideInBytes = stride;
++  device->cp()->GetDeferredCommandList().D3DIASetVertexBuffers(0, 1, &view);
++}
++
++void NrCmdD3D12::SetIndexBuffer(nrhi::Buffer* buffer, uint64_t offset, uint32_t size_bytes) {
++  D3D12_INDEX_BUFFER_VIEW view;
++  view.BufferLocation = static_cast<NrBufferD3D12*>(buffer)->gpu_va + offset;
++  view.SizeInBytes = size_bytes;
++  view.Format = DXGI_FORMAT_R16_UINT;
++  device->cp()->GetDeferredCommandList().D3DIASetIndexBuffer(&view);
++}
++
++void NrCmdD3D12::SetIndexBuffer32(nrhi::Buffer* buffer, uint64_t offset, uint32_t size_bytes) {
++  D3D12_INDEX_BUFFER_VIEW view;
++  view.BufferLocation = static_cast<NrBufferD3D12*>(buffer)->gpu_va + offset;
++  view.SizeInBytes = size_bytes;
++  view.Format = DXGI_FORMAT_R32_UINT;
++  device->cp()->GetDeferredCommandList().D3DIASetIndexBuffer(&view);
++}
++
++void NrCmdD3D12::SetPrimitiveTopology(nrhi::PrimitiveTopology topology) {
++  device->cp()->GetDeferredCommandList().D3DIASetPrimitiveTopology(
++      topology == nrhi::PrimitiveTopology::kTriangleStrip ? D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP
++                                                          : D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++}
++
++void NrCmdD3D12::Draw(uint32_t vertex_count, uint32_t start_vertex) {
++  if (failed_table_params_ != 0) return;
++  device->cp()->GetDeferredCommandList().D3DDrawInstanced(vertex_count, 1, start_vertex, 0);
++}
++
++void NrCmdD3D12::DrawIndexed(uint32_t index_count, uint32_t start_index, int32_t base_vertex) {
++  if (failed_table_params_ != 0) return;
++  device->cp()->GetDeferredCommandList().D3DDrawIndexedInstanced(index_count, 1, start_index,
++                                                                 base_vertex, 0);
++}
++
++void NrCmdD3D12::CopyBufferToTexture(nrhi::Texture* dst, uint32_t mip, uint32_t array_slice,
++                                     nrhi::Buffer* src, uint64_t src_offset, uint32_t row_pitch,
++                                     uint32_t width, uint32_t height, uint32_t depth) {
++  auto* t = static_cast<NrTextureD3D12*>(dst);
++  D3D12_TEXTURE_COPY_LOCATION dst_loc{};
++  dst_loc.pResource = t->resource;
++  dst_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++  dst_loc.SubresourceIndex = mip + array_slice * t->desc.mip_levels;
++  D3D12_TEXTURE_COPY_LOCATION src_loc{};
++  src_loc.pResource = static_cast<NrBufferD3D12*>(src)->resource;
++  src_loc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
++  src_loc.PlacedFootprint.Offset = src_offset;
++  src_loc.PlacedFootprint.Footprint.Format = t->dxgi_format;
++  src_loc.PlacedFootprint.Footprint.Width = width;
++  src_loc.PlacedFootprint.Footprint.Height = height;
++  src_loc.PlacedFootprint.Footprint.Depth = depth;
++  src_loc.PlacedFootprint.Footprint.RowPitch = row_pitch;
++  device->cp()->GetDeferredCommandList().D3DCopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc,
++                                                              nullptr);
++}
++
++void NrCmdD3D12::CopyTextureToBuffer(nrhi::Buffer* dst, uint64_t dst_offset, uint32_t row_pitch,
++                                     nrhi::Texture* src, uint32_t mip, uint32_t width,
++                                     uint32_t height) {
++  auto* t = static_cast<NrTextureD3D12*>(src);
++  D3D12_TEXTURE_COPY_LOCATION src_loc{};
++  src_loc.pResource = t->resource;
++  src_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++  src_loc.SubresourceIndex = mip;
++  D3D12_TEXTURE_COPY_LOCATION dst_loc{};
++  dst_loc.pResource = static_cast<NrBufferD3D12*>(dst)->resource;
++  dst_loc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
++  dst_loc.PlacedFootprint.Offset = dst_offset;
++  dst_loc.PlacedFootprint.Footprint.Format = t->dxgi_format;
++  dst_loc.PlacedFootprint.Footprint.Width = width;
++  dst_loc.PlacedFootprint.Footprint.Height = height;
++  dst_loc.PlacedFootprint.Footprint.Depth = 1;
++  dst_loc.PlacedFootprint.Footprint.RowPitch = row_pitch;
++  device->cp()->GetDeferredCommandList().D3DCopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc,
++                                                              nullptr);
++}
++
++void NrCmdD3D12::Barrier(nrhi::Texture* texture, ResourceState before, ResourceState after) {
++  auto* t = static_cast<NrTextureD3D12*>(texture);
++  device->cp()->PushTransitionBarrier(t->resource,
++                                      ToStates(before, device->guest_output_state()),
++                                      ToStates(after, device->guest_output_state()));
++}
++
++void NrCmdD3D12::RecordNative(std::function<void(void* command_list)> record) {
++  device->cp()->GetDeferredCommandList().CallWithCommandList(std::move(record));
++  ResetFrameState();
++}
++
++void NrCmdD3D12::FlushBarriers() { device->cp()->SubmitBarriers(); }
++
++void NrCmdD3D12::ProfileRegion(const char* name) { device->profiler().Mark(name); }
++void NrCmdD3D12::StartPicture() { device->pictures().Mark("picture"); }
++void NrCmdD3D12::EndPicture() { device->pictures().Mark(nullptr); }
++void NrCmdD3D12::StartPixelCount() { device->pixel_counter().Start(); }
++void NrCmdD3D12::EndPixelCount() { device->pixel_counter().End(); }
++
++}  // namespace
++
++nrhi::Device* CreateNativeRhiDevice(D3D12CommandProcessor* command_processor) {
++  return new NrDeviceD3D12(command_processor);
++}
++
++void DestroyNativeRhiDevice(nrhi::Device* device) {
++  delete static_cast<NrDeviceD3D12*>(device);
++}
++
++nrhi::Cmd* NativeRhiBeginPass(nrhi::Device* device) {
++  return static_cast<NrDeviceD3D12*>(device)->BeginPass();
++}
++
++nrhi::Cmd* NativeRhiBeginFrame(nrhi::Device* device, ID3D12Resource* guest_output_resource,
++                               DXGI_FORMAT guest_output_format,
++                               D3D12_RESOURCE_STATES guest_output_internal_state, uint32_t width,
++                               uint32_t height, nrhi::Texture** guest_output_out) {
++  return static_cast<NrDeviceD3D12*>(device)->BeginFrame(
++      guest_output_resource, guest_output_format, guest_output_internal_state, width, height,
++      guest_output_out);
++}
++
++}  // namespace rex::gpu::d3d12
+diff --git a/src/gpu/xenos/d3d12/native_rhi_d3d12.h b/src/gpu/xenos/d3d12/native_rhi_d3d12.h
+new file mode 100644
+index 00000000..7cf21d51
+--- /dev/null
++++ b/src/gpu/xenos/d3d12/native_rhi_d3d12.h
+@@ -0,0 +1,37 @@
++#pragma once
++
++// D3D12 implementation of the native-render RHI (rex/graphics/native_rhi.h).
++// Constructed and owned by the D3D12 command processor; a thin passthrough
++// onto the deferred command list, the CP barrier queue and the CP submission
++// counters, reproducing exactly the D3D12 usage the scene renderer was
++// originally written against.
++
++#include <cstdint>
++
++#include <rex/gpu/native_rhi.h>
++#include "gpu/xenos/host/d3d12/d3d12_api.h"
++
++namespace rex::gpu::d3d12 {
++
++class D3D12CommandProcessor;
++
++// Creates the device wrapper (call once; destroy with
++// DestroyNativeRhiDevice after all GPU work completed).
++nrhi::Device* CreateNativeRhiDevice(D3D12CommandProcessor* command_processor);
++void DestroyNativeRhiDevice(nrhi::Device* device);
++
++// Per-frame, inside the guest-output refresher: wraps the presenter's guest
++// output resource (cached by identity), drains completed retirement, and
++// returns the frame Cmd. guest_output_out receives the wrapped texture.
++nrhi::Cmd* NativeRhiBeginFrame(nrhi::Device* device,
++                               ID3D12Resource* guest_output_resource,
++                               DXGI_FORMAT guest_output_format,
++                               D3D12_RESOURCE_STATES guest_output_internal_state,
++                               uint32_t width, uint32_t height,
++                               nrhi::Texture** guest_output_out);
++
++// Mid-frame, at a native resolve callback: returns the Cmd recording into the
++// command processor's current command list (no frame maintenance).
++nrhi::Cmd* NativeRhiBeginPass(nrhi::Device* device);
++
++}  // namespace rex::gpu::d3d12

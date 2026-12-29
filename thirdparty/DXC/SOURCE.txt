@@ -1,0 +1,6 @@
+microsoft/DirectXShaderCompiler, release v1.10.2611, dxc_2026_11_26.zip
+(sha256 c3a3a2ae487b80907671eb2b141749a875fe316f50de228d1bf20eb96374f113), downloaded 2026-12-29.
+
+bin/dxcompiler.dll is bin/x64 of that zip, unchanged and signed by Microsoft (LLVM license).
+dxil.dll is left out: it is under Microsoft's own terms (Windows only), and this compiler signs
+its shaders without it.

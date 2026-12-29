@@ -1,0 +1,27 @@
+hedge-dev/XenosRecomp @ 70a084c (MIT, see LICENSE.md).
+
+Copied: *.h and shader_recompiler.cpp. main.cpp and dxc_compiler.* are not used;
+tools/xenos_recomp has its own driver (HLSL output only). pch.h is replaced by
+tools/xenos_recomp/prelude.h, and shader_common.h by
+tools/xenos_recomp/shader_common.h (adapted copy).
+
+Changes for this game in shader_recompiler.cpp, each marked "Motocross:":
+- Interpolators: normal, tangent and binormal added to the fixed set.
+- Vertex inputs: an element fetched from several addresses is declared once.
+- Samplers missing from the constant table (vertex texture fetch, fetch
+  constants 16-19) use VERTEX_FETCH_* from shader_common.h.
+- Bool constants missing from the constant table test g_Booleans directly
+  (pixel shader bools are addressed from 128).
+- 1D textures are sampled from the 2D heap (tfetch1D).
+- getGradients is translated, and fetches that still aren't leave a comment
+  (upstream drops them silently).
+- Vertex shader exports without a declared interpolator (depth-only draws) go
+  to an unused variable (upstream reads past the end of the map).
+- Vertex shaders get XENOS_VERTEX_SHADER so shader_common.h samples mip 0.
+- Vertex fetches whose components are all constants emit only the constant
+  writes (upstream printed an invalid "rN. = input.;").
+- Vertex shaders start with the vertex index in r0.x, as on Xenos
+  (upstream only did this for Unleashed Recompiled's instanced draws).
+- Vertex positions are scaled by g_PositionScale, for draws whose positions
+  are already in pixels.
+- Pixel shaders get the pixel position in guest pixels (g_PixelScale).

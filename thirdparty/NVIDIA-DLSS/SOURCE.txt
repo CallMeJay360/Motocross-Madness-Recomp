@@ -1,0 +1,6 @@
+NVIDIA/DLSS, main at 9981c6350dc58c0ce21f024fd65e31e851c31689 (DLL 310.9.16),
+downloaded 2026-12-23. NVIDIA RTX SDKs License, see LICENSE.txt. Unchanged.
+
+bin/      from lib/Windows_x86_64/rel (signed by NVIDIA)
+lib/      from lib/Windows_x86_64/x64
+Used by src/native/dlss_pass.cpp. Check the license's terms again before publishing.

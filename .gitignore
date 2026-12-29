@@ -1,0 +1,15 @@
+# Game files and everything made from them never go in the repository.
+assets/
+data/
+generated/
+out/
+*.xex
+
+# Other people's binaries (see BUILDING.md).
+*.dll
+*.lib
+*.exe
+
+__pycache__/
+*.log
+!COPYING.LIB

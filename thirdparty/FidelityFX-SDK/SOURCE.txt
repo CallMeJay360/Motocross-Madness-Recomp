@@ -1,0 +1,6 @@
+GPUOpen-LibrariesAndSDKs/FidelityFX-SDK, tag v1.1.4 (FSR 3.1), downloaded 2026-12-23.
+MIT, see LICENSE.txt. Unchanged.
+
+bin/      from PrebuiltSignedDLL (signed by AMD). The .lib isn't used: the game loads the DLL.
+include/  from ffx-api/include/ffx_api
+Used by src/native/fsr3_pass.cpp; CMakeLists.txt copies the DLL next to the game.
