@@ -40,6 +40,11 @@ Madness Setup**), pick the new zip under **Update** (or drop it on the window) a
 update**. Your saves, profiles, settings and unpacked game files stay; the replaced program
 files are kept in `previous_version`.
 
+## RecompLauncher
+
+The game can also be installed with [RecompLauncher](https://recomplauncher.com): it asks for your
+game file and system update folder, sets the game up, and installs new releases itself.
+
 ## Profiles and your rider
 
 The game asks who is playing when it starts. **Profiles and Avatar** on the main menu keeps several riders apart, each with their own save and avatar.

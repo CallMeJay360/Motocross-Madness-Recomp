@@ -3,6 +3,12 @@
 What this PC version adds or fixes compared to the original Xbox 360 game. Current as of
 29 December 2026.
 
+## New in 1.1
+
+- RecompLauncher support: `recomplauncher.json` in the release, a setup without a window
+  (`--prepare`), and the Update box hidden when the game is run from RecompLauncher, which
+  updates it itself.
+
 ## Rendering
 
 - A native Direct3D 12 renderer draws the game, its menus and its HUD. The Xbox 360 way of

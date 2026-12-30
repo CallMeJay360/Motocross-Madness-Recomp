@@ -4,7 +4,8 @@ usage: make_package.py <clean build folder> <SDK git checkout> <setup window bui
 
 The clean build folder holds sdk/ and game/ built away from any personal folder.
 """
-import getpass, os, re, shutil, subprocess, sys, zipfile
+import getpass
+import json, os, re, shutil, subprocess, sys, zipfile
 from pathlib import Path
 
 PROJECT = Path(__file__).resolve().parent.parent
@@ -49,6 +50,37 @@ def copy(source: Path, target: Path):
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(source, target)
 
+
+# github.com/elripalda/RecompLauncher, docs/DEVELOPERS.md.
+RECOMPLAUNCHER = {
+    "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+    "format": 1,
+    "repo": "CallMeJay360/Motocross-Madness-Recomp",
+    "inputs": [
+        {"id": "game", "label": "Your Motocross Madness (XBLA) game file",
+         "help": "The downloaded game file, title ID 58410B0F.",
+         "formats": [{"type": "file"}]},
+        {"id": "system_update", "role": "other",
+         "label": "Your Xbox 360 system update, unpacked",
+         "help": "The folder with FFFE07DF00000002 and FFFE07DF00000006 (2.0.13604.0 or 17559).",
+         "formats": [{"type": "folder"}]},
+    ],
+    "prepare": {
+        "program": [f"{NAME}.exe"],
+        "args": ["--prepare", "--game={input:game}", "--system-update={input:system_update}"],
+        "label": "Unpacking your game",
+        "done": ["{install}/data/installed"],
+        "keeps_copy": True,
+    },
+    "start": {
+        "program": ["game/motocross.exe"],
+        "args": ["--title.game_root={install}/data/assets", "--ui.fullscreen=false",
+                 "--ui.window_width=1280", "--ui.window_height=720"],
+    },
+    "folders": {"game": [{"path": "{install}/data"}], "logs": [{"path": "{install}/game/logs"}]},
+    "saves": ["{install}/game/user", "{install}/game/recomp_settings.ini",
+              "{install}/Your Avatar/avatar.bin"],
+}
 
 LICENCE_INTRO = """Licences of this port and of the work it uses. See CREDITS.md for who made what.
 
@@ -123,6 +155,10 @@ def main():
         "[log]\nlevel = \"info\"\n\n"
         "[gpu.xenos]\n# Some of the game's textures use fetch constants marked invalid.\n"
         "allow_invalid_fetch_constants = true\n")
+
+    # How RecompLauncher sets the game up and starts it. In the release only, not the repository.
+    (package / "recomplauncher.json").write_text(json.dumps(RECOMPLAUNCHER, indent=2) + "\n",
+                                                 encoding="utf-8")
 
     # Licences.
     third = PROJECT / "thirdparty"

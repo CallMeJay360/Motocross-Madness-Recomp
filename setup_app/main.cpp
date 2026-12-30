@@ -10,6 +10,7 @@
 // --setup shows the window even when everything is set up. Built for Windows and Linux.
 
 #include <atomic>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -55,6 +56,12 @@ bool UnderProton() {
 #else
   return false;
 #endif
+}
+
+// RecompLauncher installs and updates the game itself, and says so in the environment.
+bool UnderRecompLauncher() {
+  const char* value = SDL_getenv("RECOMPLAUNCHER");
+  return value && std::string_view(value) == "1";
 }
 
 struct App {
@@ -293,17 +300,19 @@ void Draw(App& app, float scale) {
       ImGui::SameLine(ImGui::GetWindowWidth() - width - ImGui::GetStyle().WindowPadding.x);
       if (ImGui::Button("Add to Steam", ImVec2(width, 0))) app.ask_steam = true;
     }
-    ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::Spacing();
-    if (PathRow("Update: the new release's zip (or drop it on this window)", app.release_zip,
-                scale)) {
-      static constexpr SDL_DialogFileFilter kZip = {"Zip", "zip"};
-      SDL_ShowOpenFileDialog(PickedZip, &app, app.window, &kZip, 1, nullptr, false);
+    if (!UnderRecompLauncher()) {
+      ImGui::Spacing();
+      ImGui::Separator();
+      ImGui::Spacing();
+      if (PathRow("Update: the new release's zip (or drop it on this window)", app.release_zip,
+                  scale)) {
+        static constexpr SDL_DialogFileFilter kZip = {"Zip", "zip"};
+        SDL_ShowOpenFileDialog(PickedZip, &app, app.window, &kZip, 1, nullptr, false);
+      }
+      ImGui::BeginDisabled(app.release_zip.empty());
+      if (ImGui::Button("Start update")) StartUpdate(app);
+      ImGui::EndDisabled();
     }
-    ImGui::BeginDisabled(app.release_zip.empty());
-    if (ImGui::Button("Start update")) StartUpdate(app);
-    ImGui::EndDisabled();
   }
 
   if (!app.message.empty()) {
@@ -350,6 +359,58 @@ void LoadFont(float scale) {
   ImGui::GetIO().Fonts->AddFontDefault(&config);
 }
 
+// The setup without a window, for RecompLauncher (recomplauncher.json in the release):
+//   --prepare --game=<game file> --system-update=<folder>
+// It prints "progress <0 to 1> <what>" lines, and "wrong-input <id> <why>" for a file that
+// won't do. Once set up it does nothing, also without the two files.
+int Prepare(const fs::path& root, int argc, char** argv) {
+  const auto say = [](const std::string& line) {
+    std::fputs((line + "\n").c_str(), stdout);
+    std::fflush(stdout);
+  };
+  const auto argument = [&](std::string_view name) {
+    for (int i = 1; i < argc; ++i) {
+      const std::string_view text = argv[i];
+      if (text.starts_with(name)) return std::string(text.substr(name.size()));
+    }
+    return std::string();
+  };
+  if (setup::IsInstalled(root)) {
+    say("progress 1 Already built");
+    return 0;
+  }
+  const std::string game = argument("--game=");
+  const std::string update = argument("--system-update=");
+  if (game.empty()) {
+    say("wrong-input game Choose your Motocross Madness game file.");
+    return 1;
+  }
+  if (update.empty() || setup::FindUpdateFolder(FromUtf8(update)).empty()) {
+    say("wrong-input system_update Choose the folder with your unpacked Xbox 360 system update.");
+    return 1;
+  }
+  std::string error;
+  try {
+    int last = -1;
+    error = setup::Install(root, FromUtf8(game), FromUtf8(update),
+                           [&](float fraction, const std::string& step) {
+                             const int percent = int(fraction * 100);
+                             if (percent == last) return;
+                             last = percent;
+                             char number[16];
+                             std::snprintf(number, sizeof number, "%.2f", fraction);
+                             say("progress " + std::string(number) + " " + step);
+                           });
+  } catch (const std::exception&) {
+    error = "A file could not be read or written.";
+  }
+  if (error.empty()) return 0;
+  const bool game_file = error.starts_with("That file") || error.starts_with("That is not") ||
+                         error.starts_with("Unpacking the game");
+  say((game_file ? "wrong-input game " : "") + error);
+  return 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -358,6 +419,9 @@ int main(int argc, char** argv) {
   if (!base) return 1;
   app.root = FromUtf8(base);
   if (!app.root.has_filename()) app.root = app.root.parent_path();  // drop the trailing slash
+  for (int i = 1; i < argc; ++i) {
+    if (std::string_view(argv[i]) == "--prepare") return Prepare(app.root, argc, argv);
+  }
   app.ready = setup::IsInstalled(app.root);
   std::error_code ec;
   app.record = fs::exists(app.RecordFile(), ec);
